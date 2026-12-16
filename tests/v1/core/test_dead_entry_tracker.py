@@ -1314,7 +1314,7 @@ def test_freed_counts_are_logged(monkeypatch):
     assert lines == [
         (
             "Freed dead prefix-cache entries so far: 2 attention blocks, "
-            "0 Mamba states, 0 sliding-window blocks."
+            "0 Mamba states, 0 sliding-window blocks, 0 duplicate copies."
         )
     ]
     # Nothing new freed: no new line.
@@ -1511,3 +1511,118 @@ def test_swa_only_flag_changes_runs_under_pressure():
     on = _swa_only_manager(48, free_dead=True, retention=0)
     assert _trace(on, seed=0) != _trace(off, seed=0)
     assert on.dead_tracker is not None and sum(on.dead_tracker.num_freed) > 0
+
+
+# ---- duplicate copies ------------------------------------------------------
+# Two requests that compute the same blocks (neither hit the other) cache two
+# copies of each entry; a hit takes any copy, so one is redundant.
+
+
+def _copies(pool, request, group=ATTN):
+    return [
+        len(pool.cached_blocks_for(make_block_hash_with_group_id(h, group)))
+        for h in request.block_hashes[:4]
+    ]
+
+
+def test_duplicate_released_while_another_copy_is_held_is_freed():
+    pool, tracker = make_pool()
+    a = make_request("a", list(range(4 * BLOCK_SIZE)))
+    b = make_request("b", list(range(4 * BLOCK_SIZE)))
+    attn_a = cache_chain(pool, a, 4, ATTN)
+    attn_b = cache_chain(pool, b, 4, ATTN)
+    state = cache_state(pool, b, 3)
+    assert _copies(pool, a) == [2] * 4
+    pool.new_step_starts()  # both copies hold contents now
+    pool.free_blocks(reversed(attn_a))
+    tracker.drain()
+    # b still holds its copies: a's go to the front of the free queue.
+    assert _copies(pool, a) == [1] * 4
+    assert tracker.num_duplicates_freed == 4
+    assert set(free_queue_head(pool, 4)) == {blk.block_id for blk in attn_a}
+    pool.free_blocks(reversed(attn_b))
+    pool.free_blocks([state])
+    tracker.drain()
+    assert _copies(pool, b) == [1] * 4
+    assert tracker.num_duplicates_freed == 4
+
+
+def test_newest_idle_copy_is_kept():
+    """Both copies idle: the one released last stays, the older one goes,
+    unless its contents are not written yet (cached in this step)."""
+    pool, tracker = make_pool()
+    a = make_request("a", list(range(4 * BLOCK_SIZE)))
+    b = make_request("b", list(range(4 * BLOCK_SIZE)))
+    attn_a = cache_chain(pool, a, 4, ATTN)
+    state_a = cache_state(pool, a, 3)
+    pool.free_blocks(reversed(attn_a))
+    pool.free_blocks([state_a])
+    tracker.drain()
+    attn_b = cache_chain(pool, b, 4, ATTN)
+    pool.new_step_starts()  # b's forward ran: its copies hold contents
+    pool.free_blocks(reversed(attn_b))
+    tracker.drain()
+    kept = {
+        pool.cached_blocks_for(make_block_hash_with_group_id(h, ATTN))[0].block_id
+        for h in b.block_hashes[:4]
+    }
+    assert kept == {blk.block_id for blk in attn_b}
+    assert tracker.num_duplicates_freed == 4
+    assert cached(pool, a, 3, STATE)
+
+
+@pytest.mark.parametrize("layout", ["mamba", "swa"])
+def test_duplicate_copies_are_freed_without_changing_hits(layout):
+    """With no memory pressure, freeing duplicate copies changes no hit or
+    junction, and the workload does create duplicates."""
+    if layout == "mamba":
+        kwargs = {}
+    else:
+        kwargs = dict(
+            num_state_groups=0, sliding_window=2 * MANAGER_BLOCK_SIZE, retention=0
+        )
+    assert_never_frees_an_entry_that_could_hit(
+        1, 3, max_decode_tokens=3 * MANAGER_BLOCK_SIZE, **kwargs
+    )
+    on = make_manager(20_000, free_dead=True, **kwargs)
+    _chunked_trace(on, 1, 3, max_decode_tokens=3 * MANAGER_BLOCK_SIZE)
+    assert on.dead_tracker is not None and on.dead_tracker.num_duplicates_freed > 0
+
+
+def test_unwritten_copy_is_the_one_freed():
+    """A copy cached in this step and released before its forward ran holds
+    no contents yet, so the older copy stays."""
+    pool, tracker = make_pool()
+    a = make_request("a", list(range(4 * BLOCK_SIZE)))
+    b = make_request("b", list(range(4 * BLOCK_SIZE)))
+    attn_a = cache_chain(pool, a, 4, ATTN)
+    state_a = cache_state(pool, a, 3)
+    pool.free_blocks(reversed(attn_a))
+    pool.free_blocks([state_a])
+    pool.new_step_starts()
+    attn_b = cache_chain(pool, b, 4, ATTN)
+    pool.free_blocks(reversed(attn_b))
+    tracker.drain()
+    kept = {
+        pool.cached_blocks_for(make_block_hash_with_group_id(h, ATTN))[0].block_id
+        for h in a.block_hashes[:4]
+    }
+    assert kept == {blk.block_id for blk in attn_a}
+    assert tracker.num_duplicates_freed == 4
+
+
+def test_held_copy_without_contents_is_not_trusted():
+    """The copy a request holds was cached for a step that has not run (it can
+    still be uncached, e.g. by a preemption): the released written copy stays."""
+    pool, tracker = make_pool()
+    a = make_request("a", list(range(4 * BLOCK_SIZE)))
+    b = make_request("b", list(range(4 * BLOCK_SIZE)))
+    attn_a = cache_chain(pool, a, 4, ATTN)
+    state_a = cache_state(pool, a, 3)
+    pool.new_step_starts()
+    cache_chain(pool, b, 4, ATTN)  # held, not written yet
+    pool.free_blocks(reversed(attn_a))
+    pool.free_blocks([state_a])
+    tracker.drain()
+    assert _copies(pool, a) == [2] * 4
+    assert tracker.num_duplicates_freed == 0

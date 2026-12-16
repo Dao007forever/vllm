@@ -32,6 +32,13 @@ usable state below an A block kills that block, and W blocks no usable state
 needs are freed. Freed blocks go to the front of the free queue, so they are
 reused before any live entry is evicted.
 
+An A or W block that holds a second cached copy of an entry is redundant: a
+hit takes any copy. When one is released, one copy is kept (one a request
+still holds, else the one just released, the most recent) and the other idle
+copies go to the front of the free queue, unless a copy also carries an entry
+no other block has. Mamba states are left alone: the copy a running request
+holds can still be rewritten or moved.
+
 A entries freed this way stay in a hash-only list (per group) so that
 junction detection (an A prefix deeper than the hybrid hit) still sees them:
 the junction is the coordinator's first full-attention lookup replayed over
@@ -80,6 +87,7 @@ from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
+    KVCacheBlock,
     get_block_hash,
     get_group_id,
     make_block_hash_with_group_id,
@@ -182,6 +190,8 @@ class DeadEntryTracker:
         self._released: list[BlockHash] = []
         # W blocks to check against the windows of the usable states.
         self._swa_check: deque[BlockHash] = deque()
+        # Released blocks whose entry has another cached copy.
+        self._duplicates: deque[KVCacheBlock] = deque()
         # Fine-grained only: nodes whose A entries to check against the
         # usable states.
         self._attn_check: deque[BlockHash] = deque()
@@ -197,6 +207,8 @@ class DeadEntryTracker:
         )
         self.num_freed = [0, 0, 0]  # [attention blocks, states, W blocks]
         self._num_logged = [0, 0, 0]
+        self.num_duplicates_freed = 0
+        self._num_duplicates_logged = 0
         self._last_log = time.monotonic()
 
     # ---- hooks (record only) -------------------------------------------
@@ -277,11 +289,23 @@ class DeadEntryTracker:
                     self._recount(node)
                 self._swa_check.append(block_hash)  # prune it if now empty
 
-    def on_release(self, group_id: int, block_hash: BlockHash):
+    def on_release(
+        self,
+        group_id: int,
+        block_hash: BlockHash,
+        block: "KVCacheBlock | None" = None,
+    ):
         """A block's last reference went away (e.g. a request finished, or a
         W block slid out of a running request's window)."""
         if block_hash not in self.parent:
             return
+        counts = (
+            self.attn_count[group_id]
+            if group_id in self.attn_count
+            else self.swa_count.get(group_id)
+        )
+        if block is not None and counts is not None and counts.get(block_hash, 0) > 1:
+            self._duplicates.append(block)
         if group_id in self.attn_count:
             self._released.append(block_hash)
             if self.fine_grained:
@@ -712,6 +736,7 @@ class DeadEntryTracker:
                 or self._released
                 or self._attn_check
                 or self._swa_check
+                or self._duplicates
             ):
                 if self._killed:
                     # A full A block is gone (and was not cached again since):
@@ -748,6 +773,9 @@ class DeadEntryTracker:
                         self._free_unneeded(node)
                         self._drop_node_if_empty(node)
                     continue
+                if self._duplicates:
+                    self._drop_duplicates(self._duplicates.popleft())
+                    continue
                 node = self._swa_check.popleft()
                 if node not in self.parent:
                     continue
@@ -759,18 +787,60 @@ class DeadEntryTracker:
             self._draining = False
         self._maybe_log()
 
+    def _redundant(self, block: KVCacheBlock) -> bool:
+        """Every entry of `block` has another cached copy."""
+        pool = self.block_pool
+        keys = pool.cached_block_keys(block)
+        return bool(keys) and all(
+            any(b is not block for b in pool.cached_blocks_for(key)) for key in keys
+        )
+
+    def _drop_duplicates(self, block: KVCacheBlock) -> None:
+        """`block` was released while another copy of its entry is cached:
+        keep one copy and move the redundant idle ones to the free-queue
+        head. The kept copy must hold its contents (a copy cached for a step
+        that has not run can still be uncached, e.g. by a preemption): one a
+        request holds, else `block` (released last, so the most recent), else
+        any idle written copy."""
+        pool = self.block_pool
+        if block.ref_cnt or block.block_hash is None or not self._redundant(block):
+            return
+        copies = {
+            b.block_id: b
+            for key in pool.cached_block_keys(block)
+            for b in pool.cached_blocks_for(key)
+            if b is not block
+        }.values()
+        written = [b for b in (*copies, block) if not pool.is_block_unmaterialized(b)]
+        keeper = next((b for b in written if b.ref_cnt), None)
+        if keeper is None and block in written:
+            keeper = block
+        if keeper is None and written:
+            keeper = written[0]
+        if keeper is None:
+            return
+        victims = [b for b in (*copies, block) if b is not keeper and not b.ref_cnt]
+        for victim in victims:
+            if self._redundant(victim) and pool.drop_cached_block(victim):
+                self.num_duplicates_freed += 1
+
     def _maybe_log(self) -> None:
-        if self.num_freed == self._num_logged:
+        if (
+            self.num_freed == self._num_logged
+            and self.num_duplicates_freed == self._num_duplicates_logged
+        ):
             return
         now = time.monotonic()
         if now - self._last_log < _LOG_INTERVAL_S:
             return
         self._last_log = now
         self._num_logged = list(self.num_freed)
+        self._num_duplicates_logged = self.num_duplicates_freed
         logger.info(
             "Freed dead prefix-cache entries so far: %d attention blocks, "
-            "%d Mamba states, %d sliding-window blocks.",
+            "%d Mamba states, %d sliding-window blocks, %d duplicate copies.",
             *self.num_freed,
+            self.num_duplicates_freed,
         )
 
     def ghost_attention_hit(

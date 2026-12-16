@@ -900,7 +900,7 @@ class BlockPool:
                     # Every entry of the block (a partial one can share it).
                     for key in self.cached_block_keys(block):
                         self.dead_tracker.on_release(
-                            get_group_id(key), get_block_hash(key)
+                            get_group_id(key), get_block_hash(key), block
                         )
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
