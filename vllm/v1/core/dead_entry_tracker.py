@@ -42,9 +42,12 @@ holds can still be rewritten or moved.
 A entries freed this way stay in a hash-only list (per group) so that
 junction detection (an A prefix deeper than the hybrid hit) still sees them:
 the junction is the coordinator's first full-attention lookup replayed over
-cached and freed entries. The list holds as many entries as the pool has
-blocks, so a freed entry is forgotten about when LRU would have reused its
-block.
+cached and freed entries. A freed entry counts only as long as LRU would have
+kept its block: cached blocks sit in the free queue in release order, so once
+LRU evicts a cached A block released after it, its block would be gone too.
+Without this, freed entries outlive their blocks by far (only dead frees
+push them out), and stale junctions split prefills and pin Mamba states that
+are never reused.
 
 An A block can lose its entry while a running request holds it and blocks
 below it (a KV connector reporting it invalid). Nothing below it can hit any
@@ -201,7 +204,13 @@ class DeadEntryTracker:
         # again.
         self.broken: dict[BlockHash, set[int]] = {}
         # A entries (hash with group id) freed as dead, for junction detection.
-        self.ghost: OrderedDict[BlockHashWithGroupId, None] = OrderedDict()
+        # Each maps to the release sequence number of its block.
+        self.ghost: OrderedDict[BlockHashWithGroupId, int] = OrderedDict()
+        # Release sequence numbers of idle A blocks, and the highest one LRU
+        # has evicted: a ghost released at or before it would be gone.
+        self._release_seq: dict[int, int] = {}
+        self._next_seq = 0
+        self._lru_frontier = -1
         self.ghost_capacity = (
             block_pool.num_gpu_blocks if ghost_capacity is None else ghost_capacity
         )
@@ -297,6 +306,9 @@ class DeadEntryTracker:
     ):
         """A block's last reference went away (e.g. a request finished, or a
         W block slid out of a running request's window)."""
+        if block is not None and group_id in self.attn_count:
+            self._release_seq[block.block_id] = self._next_seq
+            self._next_seq += 1
         if block_hash not in self.parent:
             return
         counts = (
@@ -314,6 +326,12 @@ class DeadEntryTracker:
             self._released.append(block_hash)
         elif group_id in self.swa_count:
             self._swa_check.append(block_hash)
+
+    def on_lru_evict(self, block: KVCacheBlock) -> None:
+        """LRU is reusing the cached `block` (`BlockPool.get_new_blocks`)."""
+        seq = self._release_seq.pop(block.block_id, None)
+        if seq is not None and seq > self._lru_frontier:
+            self._lru_frontier = seq
 
     def reset(self):
         self.__init__(  # type: ignore[misc]
@@ -633,7 +651,7 @@ class DeadEntryTracker:
             if self.block_pool.drop_cached_block(block):
                 if group_id in self.attn_count:
                     self.num_freed[FREED_ATTN] += 1
-                    self._add_ghosts([key])
+                    self._add_ghosts([key], block)
                 elif group_id in self.state_count:
                     self.num_freed[FREED_STATE] += 1
                 else:
@@ -656,18 +674,26 @@ class DeadEntryTracker:
                 continue
             if group_id in self.attn_count:
                 self.num_freed[FREED_ATTN] += 1
-                self._add_ghosts(keys)
+                self._add_ghosts(keys, block)
             elif group_id in self.state_count:
                 self.num_freed[FREED_STATE] += 1
             else:
                 self.num_freed[FREED_SWA] += 1
 
-    def _add_ghosts(self, keys: Iterable[BlockHashWithGroupId]) -> None:
+    def _add_ghosts(
+        self, keys: Iterable[BlockHashWithGroupId], block: KVCacheBlock
+    ) -> None:
+        seq = self._release_seq.pop(block.block_id, self._next_seq)
         for key in keys:
-            self.ghost[key] = None
+            self.ghost[key] = seq
             self.ghost.move_to_end(key)
         while len(self.ghost) > self.ghost_capacity:
             self.ghost.popitem(last=False)
+
+    def _ghost_live(self, key: BlockHashWithGroupId) -> bool:
+        """`key` was freed as dead and LRU would still have its block."""
+        seq = self.ghost.get(key)
+        return seq is not None and seq > self._lru_frontier
 
     def _needed(self, group_id: int, node: BlockHash) -> bool:
         """Fine-grained: a usable state needs the entry."""
@@ -849,6 +875,9 @@ class DeadEntryTracker:
         """Tokens the coordinator's first full-attention lookup
         (`FullAttentionManager.find_longest_cache_hit`) would match had dead
         A entries not been freed, counting cached and freed entries."""
+        # Forget entries LRU would have reused (roughly in order).
+        while self.ghost and next(iter(self.ghost.values())) <= self._lru_frontier:
+            self.ghost.popitem(last=False)
         if not self.ghost:
             return 0
         hash_block_size = self.block_pool.hash_block_size
@@ -859,7 +888,7 @@ class DeadEntryTracker:
             block_hash = block_hashes[idx]
             return all(
                 self.attn_count[g].get(block_hash)
-                or make_block_hash_with_group_id(block_hash, g) in self.ghost
+                or self._ghost_live(make_block_hash_with_group_id(block_hash, g))
                 for g in self.ghost_lookup
             )
 

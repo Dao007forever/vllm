@@ -763,8 +763,11 @@ class BlockPool:
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
+            tracker = self.dead_tracker
             if self.metrics_collector:
                 for block in ret:
+                    if tracker is not None and block.block_hash is not None:
+                        tracker.on_lru_evict(block)
                     self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
@@ -773,6 +776,8 @@ class BlockPool:
                 for block in ret:
                     # Most blocks were never cached, so skip the call when possible.
                     if block.block_hash is not None:
+                        if tracker is not None:
+                            tracker.on_lru_evict(block)
                         self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1

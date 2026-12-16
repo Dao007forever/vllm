@@ -1207,8 +1207,8 @@ def test_connector_completes_hybrid_hits(divergent, role, completes):
 
 
 def test_ghost_list_is_bounded_by_the_pool_size():
-    """Freed attention entries are forgotten about when LRU would have reused
-    their blocks: the list holds as many entries as the pool has blocks."""
+    """The list of freed attention entries holds at most as many entries as
+    the pool has blocks."""
     pool, tracker = make_pool(num_blocks=16)
     assert tracker.ghost_capacity == 16
     requests = [
@@ -1226,6 +1226,28 @@ def test_ghost_list_is_bounded_by_the_pool_size():
         return key in tracker.ghost
 
     assert ghost(requests[-1], 2) and not ghost(requests[0], 1)
+
+
+def test_ghost_expires_when_lru_would_have_reused_its_block():
+    """A freed attention entry marks a junction only while LRU would still
+    have kept its block; otherwise stale junctions outlive the cache."""
+    pool, tracker = make_pool(num_blocks=16)
+    a = make_request("a", list(range(3 * BLOCK_SIZE)))
+    attn_a, _ = run(pool, tracker, a, 3, state_at=[0])
+    b = make_request("b", list(range(1000, 1000 + 2 * BLOCK_SIZE)))
+    run(pool, tracker, b, 2, state_at=[1])
+    # A new request holds a's first block; blocks 1 and 2 were freed as dead.
+    pool.touch([attn_a[0]])
+    assert tracker.num_freed[0] == 2
+    assert tracker.ghost_attention_hit(a.block_hashes, 3 * BLOCK_SIZE) == (
+        3 * BLOCK_SIZE
+    )
+    # LRU evicts b's blocks, released after a's freed ones.
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    assert not cached(pool, b, 0, ATTN)
+    # Only the cached block remains (the coordinator's own lookup sees it).
+    assert tracker.ghost_attention_hit(a.block_hashes, 3 * BLOCK_SIZE) <= BLOCK_SIZE
+    assert not tracker.ghost
 
 
 def _hold_chain_and_lose_block(pool, tracker, request, lost: int):
