@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Free prefix-cache entries that can no longer serve a hit.
 
-A hybrid model with full-attention groups A, state groups S (Mamba, align
-mode) and optionally sliding-window groups W, all at one block size, can only
-hit at a position p that
+A hybrid model with full-attention groups A, state groups S (Mamba) and
+sliding-window groups W, all at one block size, can only hit at a position p
+that
 
 * has every A block up to p cached (in every A group),
 * has a cached state at p in every S group, and
@@ -15,7 +15,9 @@ hit at a position p that
 vLLM's KV cache grouping gives every group the same number of layers, so a
 model's A, S and W layers can each span several groups. A state at p is
 *usable* if it is cached in every S group and its windows are complete.
-Three kinds of cached entries can therefore never hit:
+Without S groups (full attention and sliding window only), the windows are
+the state: p is usable once every window ending at it is complete. Three
+kinds of cached entries can therefore never hit:
 
 * a state that is not usable, or whose A prefix has lost a block,
 * an A block with no usable state at or below it on its chain, and
@@ -115,7 +117,9 @@ class DeadEntryTracker:
         Args:
             block_pool: The pool all tracked groups allocate from.
             attn_group_ids: Full-attention groups.
-            state_group_ids: Mamba groups (align mode).
+            state_group_ids: Mamba groups. May be empty if there are
+                sliding-window groups: a position is then usable once its
+                windows are complete.
             swa_window_blocks: Sliding-window groups, each with the number of
                 contiguous blocks a hit needs (`cdiv(window - 1,
                 block_size)`).
@@ -135,7 +139,7 @@ class DeadEntryTracker:
         self.attn = _as_tuple(attn_group_ids)
         self.states = _as_tuple(state_group_ids)
         self.swa_window_blocks = dict(swa_window_blocks or {})
-        assert self.attn and self.states
+        assert self.attn and (self.states or self.swa_window_blocks)
         assert all(n >= 1 for n in self.swa_window_blocks.values())
         self.fine_grained = attn_block_units is not None
         self.attn_block_units = dict(attn_block_units or {})
@@ -372,7 +376,7 @@ class DeadEntryTracker:
         return any(c.get(node) for c in self.attn_count.values())
 
     def _has_state(self, node: BlockHash) -> bool:
-        """A state in every state group."""
+        """A state in every state group (always, with none)."""
         return all(c.get(node) for c in self.state_count.values())
 
     def _any_state(self, node: BlockHash) -> bool:

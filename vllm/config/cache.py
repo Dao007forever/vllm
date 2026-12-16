@@ -353,11 +353,13 @@ class CacheConfig:
     full-attention prefix lost a block, a full-attention block with no cached
     state at or below it, and a sliding-window block outside the window of
     every such state. Applies to hybrid models whose prefix-cached groups are
-    full attention, Mamba and optionally sliding window, in one block pool,
+    full attention plus Mamba, sliding window or both, in one block pool,
     hashed at their block size or with fine-grained (partial) prefix-cache hits
-    (without context parallelism). Not used on a node that consumes KV
-    through a connector that completes full-attention-only local hits (NIXL,
-    Mooncake, MoRIIO). Other setups run without it (with a warning)."""
+    (without context parallelism). Without Mamba, a position's sliding-window
+    blocks are its state, and dense prefix-cache retention is not supported.
+    With Mamba, not used on a node that consumes KV through a connector that
+    completes full-attention-only local hits (NIXL, Mooncake, MoRIIO). Other
+    setups run without it (with a warning)."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated

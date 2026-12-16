@@ -289,14 +289,17 @@ def hybrid_config(
     attn_block_size: int | None = None,
     swa_block_size: int | None = None,
     distinct_attn: bool = False,
+    num_state_groups: int = NUM_STATE_GROUPS,
+    retention: int | None = None,
 ):
-    """Three Mamba groups (align mode) and one full-attention group, the
-    layout vLLM gives Qwen3-Next; optionally more full-attention groups, a
-    sliding-window group of `sliding_window` tokens, or a chunked-local
-    group (a layout the tracker does not support). Full-attention and
+    """`num_state_groups` Mamba groups (three by default) and one
+    full-attention group, the layout vLLM gives Qwen3-Next; optionally more
+    full-attention groups, a sliding-window group of `sliding_window` tokens,
+    or a chunked-local group (a layout the tracker does not support). Full-attention and
     sliding-window groups use `block_size` unless given their own. With
     `distinct_attn` the extra full-attention groups have half the block
-    size, so they are looked up separately from the first one."""
+    size, so they are looked up separately from the first one. `retention`
+    is the prefix-cache retention interval (None: dense)."""
     attn = AttentionSpec(
         block_size=attn_block_size or block_size,
         num_kv_heads=1,
@@ -315,7 +318,7 @@ def hybrid_config(
             [f"mamba{i}"],
             mamba_layer(mamba, enable_prefix_caching=True, num_speculative_blocks=0),
         )
-        for i in range(NUM_STATE_GROUPS)
+        for i in range(num_state_groups)
     ]
     groups.append(new_kv_cache_group(["attn"], full_layer(attn)))
     other_attn = (
@@ -332,7 +335,10 @@ def hybrid_config(
             new_kv_cache_group(["local"], chunked_local_layer(attn, 4 * block_size))
         )
     return KVCacheConfig(
-        num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        prefix_cache_retention_interval=retention,
     )
 
 
@@ -348,6 +354,8 @@ def make_manager(
     block_size: int = MANAGER_BLOCK_SIZE,
     attn_block_size: int | None = None,
     distinct_attn: bool = False,
+    num_state_groups: int = NUM_STATE_GROUPS,
+    retention: int | None = None,
     **kwargs,
 ) -> KVCacheManager:
     """Hashes at `MANAGER_BLOCK_SIZE`: a larger Mamba `block_size` turns on
@@ -363,6 +371,8 @@ def make_manager(
             attn_block_size=attn_block_size,
             swa_block_size=MANAGER_BLOCK_SIZE,
             distinct_attn=distinct_attn,
+            num_state_groups=num_state_groups,
+            retention=retention,
         ),
         max_model_len=8192,
         scheduler_block_size=block_size,
@@ -741,13 +751,15 @@ def _chunked_trace(
     seed: int,
     chunk_blocks: int = 3,
     connector_lookup: bool = False,
+    max_decode_tokens: int = 0,
 ) -> list:
     """A random multi-turn workload with branches and chunked prefill (so
     sliding-window blocks are released while requests run); returns the hit
     and shared-prefix junction of every request. With `connector_lookup`,
     also the full-attention-only hit a KV connector with divergent local
     hybrid hits would be offered (the request then runs from the reconciled
-    hit, as with no external tokens)."""
+    hit, as with no external tokens). With `max_decode_tokens`, requests
+    also decode, and the next turn of the session continues the output."""
     rng = random.Random(seed)
     out: list = []
     histories: dict[int, list[int]] = {}
@@ -778,6 +790,13 @@ def _chunked_trace(
             computed += n
             request.num_computed_tokens = computed
             manager.new_step_starts()
+        if max_decode_tokens:
+            for _ in range(rng.randrange(1, max_decode_tokens)):
+                request.append_output_token_ids(rng.randrange(50_000))
+                assert manager.allocate_slots(request, 1) is not None
+                request.num_computed_tokens += 1
+                manager.new_step_starts()
+            histories[session] = list(request.all_token_ids)
         manager.free(request)
     return out
 
@@ -793,23 +812,25 @@ SUPPORTED_LAYOUTS = [
 
 
 def assert_never_frees_an_entry_that_could_hit(
-    seed: int, chunk_blocks: int, sliding_window, num_attn_groups, distinct_attn
+    seed: int,
+    chunk_blocks: int,
+    max_decode_tokens: int = 0,
+    **layout,
 ) -> list[int]:
     """Without memory pressure LRU never evicts, so every entry the tracker
     frees is one LRU would have kept: if any of them could serve a hit, a
     later request would hit less (or find another junction) than with the
-    flag off. Returns the tracker's freed counts."""
-    kwargs = dict(
-        sliding_window=sliding_window,
-        num_attn_groups=num_attn_groups,
-        distinct_attn=distinct_attn,
-        enable_kv_cache_events=True,
+    flag off. `layout` goes to `make_manager`. Returns the tracker's
+    freed counts."""
+    off = make_manager(20_000, free_dead=False, enable_kv_cache_events=True, **layout)
+    on = make_manager(20_000, free_dead=True, enable_kv_cache_events=True, **layout)
+    trace_off = _chunked_trace(
+        off, seed, chunk_blocks, max_decode_tokens=max_decode_tokens
     )
-    off = make_manager(20_000, free_dead=False, **kwargs)
-    on = make_manager(20_000, free_dead=True, **kwargs)
-    trace_off = _chunked_trace(off, seed, chunk_blocks)
     assert not any(isinstance(e, BlockRemoved) for e in off.take_events())
-    trace_on = _chunked_trace(on, seed, chunk_blocks)
+    trace_on = _chunked_trace(
+        on, seed, chunk_blocks, max_decode_tokens=max_decode_tokens
+    )
     assert trace_on == trace_off
     # Sanity: the workload hits and branches.
     assert sum(hit for hit, _ in trace_off) > 0
@@ -825,7 +846,11 @@ def test_never_frees_an_entry_that_could_hit(
     sliding_window, num_attn_groups, distinct_attn
 ):
     freed = assert_never_frees_an_entry_that_could_hit(
-        1, 3, sliding_window, num_attn_groups, distinct_attn
+        1,
+        3,
+        sliding_window=sliding_window,
+        num_attn_groups=num_attn_groups,
+        distinct_attn=distinct_attn,
     )
     # The tracker had dead entries to free (attention past the last state;
     # window blocks).
@@ -1315,9 +1340,9 @@ def test_every_entry_point_is_a_safe_point(monkeypatch):
 
 def test_declines_attention_only_models_with_a_dspark_drafter(monkeypatch):
     """MiniMax-M3.1 with its DSpark draft: full attention plus the drafter's
-    sliding-window cache, and no Mamba state. Every cached attention prefix can
-    serve a hit, and the drafter's cache is not modelled, so the tracker stays
-    off and says why."""
+    sliding-window cache, and no Mamba or plain sliding-window group. Every
+    cached attention prefix can serve a hit, and the drafter's cache is not
+    modelled, so the tracker stays off and says why."""
     import vllm.v1.core.kv_cache_coordinator as coordinator_module
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
@@ -1355,5 +1380,134 @@ def test_declines_attention_only_models_with_a_dspark_drafter(monkeypatch):
     )
     assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None
     [line] = [line for line in lines if "free_dead_prefix_entries" in line]
-    assert "no Mamba state groups" in line
+    assert "no Mamba or sliding-window groups" in line
     assert "DFlash/DSpark drafter" in line
+
+
+# ---- full attention and sliding window, no Mamba ---------------------------
+# The windows are the state: a position is usable once every window ending at
+# it is complete.
+
+
+def make_swa_only_pool(window_blocks: int, num_blocks: int = 96):
+    pool = BlockPool(
+        num_gpu_blocks=num_blocks, enable_caching=True, hash_block_size=BLOCK_SIZE
+    )
+    tracker = DeadEntryTracker(pool, ATTN, (), {SWA: window_blocks})
+    pool.dead_tracker = tracker
+    return pool, tracker
+
+
+def _swa_only_run(window_blocks: int, num_blocks: int, swa_at: list[int]):
+    """Cache `num_blocks` attention blocks and the window blocks at
+    `swa_at` (what sparse retention keeps), then release them."""
+    pool, tracker = make_swa_only_pool(window_blocks)
+    request = make_request("a", list(range(num_blocks * BLOCK_SIZE)))
+    attn = cache_chain(pool, request, num_blocks, ATTN)
+    swa = {i: cache_state(pool, request, i, SWA) for i in swa_at}
+    pool.free_blocks(reversed(attn))
+    pool.free_blocks(swa.values())
+    tracker.drain()
+    return pool, tracker, request, swa
+
+
+def test_swa_only_attention_past_the_last_window_is_freed():
+    """A window of two blocks is kept at blocks 2-3, so a hit can end at block
+    3 but nowhere past it: attention blocks 4-5 are dead."""
+    pool, tracker, request, _ = _swa_only_run(2, 6, [2, 3])
+    assert [cached(pool, request, i, ATTN) for i in range(6)] == [True] * 4 + [
+        False
+    ] * 2
+    assert [cached(pool, request, i, SWA) for i in (2, 3)] == [True, True]
+    assert tracker.num_freed == [2, 0, 0]
+
+
+def test_swa_only_incomplete_window_is_freed():
+    """Block 3 alone is not a window of two: no hit can end anywhere, so the
+    whole chain is freed."""
+    pool, tracker, request, _ = _swa_only_run(2, 4, [3])
+    assert not any(cached(pool, request, i, g) for i in range(4) for g in (ATTN, SWA))
+    assert not tracker.parent
+
+
+def test_swa_only_losing_a_window_block_frees_the_prefix():
+    pool, tracker, request, swa = _swa_only_run(2, 6, [2, 3])
+    pool.evict_blocks({swa[2].block_id})
+    tracker.drain()
+    assert not any(cached(pool, request, i, g) for i in range(6) for g in (ATTN, SWA))
+    assert not tracker.parent
+
+
+def test_swa_only_window_from_another_request():
+    """Windows are matched by hash, so a window two requests cached together
+    makes a position usable: B caches window block 0 of A's prefix, A block 1."""
+    pool, tracker = make_swa_only_pool(2)
+    a = make_request("a", list(range(4 * BLOCK_SIZE)))
+    b = make_request("b", list(range(BLOCK_SIZE)) + [-1] * BLOCK_SIZE)
+    attn = cache_chain(pool, a, 4, ATTN)
+    window = [cache_state(pool, b, 0, SWA), cache_state(pool, a, 1, SWA)]
+    pool.free_blocks(reversed(attn))
+    pool.free_blocks(window)
+    tracker.drain()
+    assert [cached(pool, a, i, ATTN) for i in range(4)] == [True, True, False, False]
+    assert cached(pool, b, 0, SWA) and cached(pool, a, 1, SWA)
+
+
+def _swa_only_manager(num_blocks: int, free_dead: bool, **kwargs) -> KVCacheManager:
+    return make_manager(
+        num_blocks,
+        free_dead=free_dead,
+        num_state_groups=0,
+        sliding_window=kwargs.pop("sliding_window", 2 * MANAGER_BLOCK_SIZE),
+        **kwargs,
+    )
+
+
+def test_swa_only_layout_attaches_the_tracker():
+    manager = _swa_only_manager(64, free_dead=True, retention=0)
+    tracker = manager.dead_tracker
+    assert tracker is not None and manager.block_pool.dead_tracker is tracker
+    assert tracker.attn == (0,) and tracker.states == ()
+    assert tracker.swa_window_blocks == {1: 2}
+    # The connector check is about loading a missing Mamba state.
+    manager = _swa_only_manager(
+        64, free_dead=True, retention=0, kv_connector_completes_hybrid_hits=True
+    )
+    assert manager.dead_tracker is not None
+    # Dense retention keeps every window: not tracked.
+    manager = _swa_only_manager(64, free_dead=True, retention=None)
+    assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None
+
+
+# (sliding_window, retention, num_attn_groups): sparse retention (main's
+# default) and periodic windows.
+SWA_ONLY_LAYOUTS = [
+    (2 * MANAGER_BLOCK_SIZE, 0, 1),
+    (3 * MANAGER_BLOCK_SIZE + 5, 0, 2),
+    (2 * MANAGER_BLOCK_SIZE, 4 * MANAGER_BLOCK_SIZE, 1),
+]
+
+
+@pytest.mark.parametrize("sliding_window,retention,num_attn_groups", SWA_ONLY_LAYOUTS)
+def test_swa_only_never_frees_an_entry_that_could_hit(
+    sliding_window, retention, num_attn_groups
+):
+    freed = assert_never_frees_an_entry_that_could_hit(
+        1,
+        3,
+        max_decode_tokens=3 * MANAGER_BLOCK_SIZE,
+        num_state_groups=0,
+        sliding_window=sliding_window,
+        retention=retention,
+        num_attn_groups=num_attn_groups,
+    )
+    # Decode attention past the last kept window.
+    assert freed[0] > 0 and freed[1] == 0
+
+
+def test_swa_only_flag_changes_runs_under_pressure():
+    """Under memory pressure the tracker frees dead entries, so runs differ."""
+    off = _swa_only_manager(48, free_dead=False, retention=0)
+    on = _swa_only_manager(48, free_dead=True, retention=0)
+    assert _trace(on, seed=0) != _trace(off, seed=0)
+    assert on.dead_tracker is not None and sum(on.dead_tracker.num_freed) > 0

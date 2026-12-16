@@ -726,19 +726,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     def _make_dead_tracker(
         self, kv_connector_completes_hybrid_hits: bool
     ) -> DeadEntryTracker | None:
-        """A tracker for models with full-attention groups, one or more Mamba
-        groups and optionally sliding-window groups, all in one block pool and
-        hashed at their block size, or with fine-grained (partial) hash hits on
-        (full-attention and Mamba blocks a multiple of the hash block size,
-        no context parallelism); None (with a warning) otherwise."""
-        if kv_connector_completes_hybrid_hits:
-            # The connector loads the Mamba state of a full-attention-only
-            # local hit, so attention past the last local state can hit.
-            logger.warning(
-                "free_dead_prefix_entries is disabled: the KV connector can "
-                "complete full-attention-only local hits on this node."
-            )
-            return None
+        """A tracker for models with full-attention groups and Mamba groups,
+        sliding-window groups or both, all in one block pool and hashed at their
+        block size, or with fine-grained (partial) hash hits on (full-attention
+        and Mamba blocks a multiple of the hash block size, no context
+        parallelism); None (with a warning) otherwise."""
         groups = self.kv_cache_config.kv_cache_groups
         managers = self.single_type_managers
         # Plain full attention and sliding window only: subclasses (sinks,
@@ -753,6 +745,14 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             for i, g in enumerate(groups)
             if g.prefix_cacheable and i not in attn + swa + state
         ]
+        if kv_connector_completes_hybrid_hits and state:
+            # The connector loads the Mamba state of a full-attention-only
+            # local hit, so attention past the last local state can hit.
+            logger.warning(
+                "free_dead_prefix_entries is disabled: the KV connector can "
+                "complete full-attention-only local hits on this node."
+            )
+            return None
         fine_grained = self.enable_partial_hash_hits
         # With partial hits, full-attention and Mamba blocks may span several
         # hash blocks (sliding window cannot: it turns partial hits off).
@@ -827,10 +827,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         managers = self.single_type_managers
         fine_grained = self.enable_partial_hash_hits
         reasons: list[str] = []
-        if not state:
+        if not state and not swa:
             reasons.append(
-                "no Mamba state groups (without a recurrent state every cached "
-                "attention prefix can serve a hit, so nothing becomes dead)"
+                "no Mamba or sliding-window groups (every cached attention "
+                "prefix can serve a hit, so nothing becomes dead)"
+            )
+        elif not state and self.retention_interval is None:
+            # Every block is then a usable position: tracking costs O(chain)
+            # per block, and little becomes dead.
+            reasons.append(
+                "sliding window without Mamba under dense prefix-cache retention"
             )
         if not attn:
             reasons.append("no plain full-attention group")
