@@ -727,9 +727,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         self, kv_connector_completes_hybrid_hits: bool
     ) -> DeadEntryTracker | None:
         """A tracker for models with full-attention groups, one or more Mamba
-        groups in align mode and optionally sliding-window groups (EAGLE block
-        drops on attention groups allowed), all in one block pool and hashed
-        at their block size, or with fine-grained (partial) hash hits on
+        groups and optionally sliding-window groups, all in one block pool and
+        hashed at their block size, or with fine-grained (partial) hash hits on
         (full-attention and Mamba blocks a multiple of the hash block size,
         no context parallelism); None (with a warning) otherwise."""
         if kv_connector_completes_hybrid_hits:
@@ -778,15 +777,13 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             return None
         swa_window_blocks = {}
         for i in swa:
-            manager = managers[i]
-            assert isinstance(manager, SlidingWindowManager)
-            swa_window_blocks[i] = SlidingWindowManager._contiguous_blocks_for_hit(
-                manager.manager_config.params.sliding_window,
-                manager.block_size,
-                False,
+            params = managers[i].manager_config.params
+            assert isinstance(params, SlidingWindowManager.Params)
+            # As `SlidingWindowManager.find_longest_cache_hit`.
+            swa_window_blocks[i] = cdiv(
+                params.sliding_window - 1, managers[i].block_size
             )
         block_pool = managers[attn[0]].block_pool
-        eagle = self._eagle_lookup_group_ids()
         attn_block_units = None
         if fine_grained:
             attn_block_units = {
@@ -802,19 +799,17 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             attn,
             state,
             swa_window_blocks,
-            eagle,
             attn_block_units=attn_block_units,
             ghost_lookup_group_ids=ghost_lookup,
         )
         block_pool.dead_tracker = tracker
         logger.info(
             "Freeing dead prefix-cache entries (attention groups %s, state groups "
-            "%s, sliding-window groups %s, EAGLE drop groups %s, attention block "
-            "sizes in hash blocks %s)",
+            "%s, sliding-window groups %s, attention block sizes in hash blocks "
+            "%s)",
             attn,
             state,
             swa_window_blocks,
-            sorted(eagle),
             attn_block_units,
         )
         return tracker
@@ -855,14 +850,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 f"other prefix-cacheable groups {rest} ({', '.join(names)}) are not "
                 "modelled"
             )
-        if not self._eagle_lookup_group_ids() <= set(attn + swa):
-            # Draft layers are attention layers; a Mamba group never drops.
-            reasons.append("an EAGLE block drop on a non-attention group")
-        if any(
-            isinstance(m, MambaManager) and m.mamba_cache_mode != "align"
-            for m in managers
-        ):
-            reasons.append("Mamba prefix caching is not in align mode")
+        if any(isinstance(m, MambaManager) and not m.prefix_caching for m in managers):
+            reasons.append("Mamba prefix caching is off")
         if attn and any(
             managers[i].block_pool is not managers[attn[0]].block_pool
             for i in attn + swa + state
@@ -875,10 +864,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 "a block size differs from the hash block size"
                 + ("" if fine_grained else " and partial hash hits are off")
             )
-        if fine_grained and any(
-            m.dcp_world_size > 1 or m.pcp_world_size > 1 for m in managers
-        ):
-            reasons.append("partial hash hits with context parallelism (DCP/PCP)")
+        if fine_grained and any(m.dcp_world_size > 1 for m in managers):
+            reasons.append("partial hash hits with decode context parallelism")
         if (
             fine_grained
             and sum(
@@ -893,16 +880,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 "partial hash hits with full attention split over several lookups"
             )
         return reasons
-
-    def _eagle_lookup_group_ids(self) -> set[int]:
-        """Groups whose hit lookup drops a block for EAGLE: every group looked
-        up together with one holding draft layers."""
-        return {
-            i
-            for group in self.attention_groups
-            if group.use_eagle
-            for i in group.group_ids
-        }
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:

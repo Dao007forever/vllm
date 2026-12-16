@@ -9,7 +9,7 @@ hit at a position p that
 * has every A block up to p cached (in every A group),
 * has a cached state at p in every S group, and
 * has, in every W group, the blocks of the window ending at p cached: the
-  last ``cdiv(sliding_window - 1, block_size)`` blocks up to p, or every
+  last `cdiv(sliding_window - 1, block_size)` blocks up to p, or every
   block from the start if p is closer to it.
 
 vLLM's KV cache grouping gives every group the same number of layers, so a
@@ -20,14 +20,6 @@ Three kinds of cached entries can therefore never hit:
 * a state that is not usable, or whose A prefix has lost a block,
 * an A block with no usable state at or below it on its chain, and
 * a W block outside the window of every usable state below it.
-
-With EAGLE, the groups holding draft layers (eagle groups, A or W) match one
-block past the hit and drop it, so a hit at p also needs p's next block in
-every eagle group. That block is usually cached later than the state: the
-state at the end of a turn ends inside a partial block, and the next turn of
-the conversation caches the block after it. A missing next block therefore
-does not make a state dead. Instead, the eagle groups' blocks at the children
-of a usable state are kept, even with no usable state below them.
 
 LRU frees them only when it reaches them, and until then they take the place
 of entries that could still hit. This tracker keeps the prefix tree of cached
@@ -53,29 +45,28 @@ the lost block is cached again first.
 
 Fine-grained (partial) hash hits
 --------------------------------
-With ``hash_block_size`` smaller than the Mamba block size, a hit can end at
+With `hash_block_size` smaller than the Mamba block size, a hit can end at
 any hash-block boundary (a *unit*), also inside a cache block. Every entry is
-keyed by the chain hash at its last unit: a full A block of ``s`` units by
+keyed by the chain hash at its last unit: a full A block of `s` units by
 the hash of its last unit, a partial A entry (a block's prefix, registered at
 a prompt's last hash boundary) and a state by the hash of the unit they end
 at; W groups then hash at their block size, one unit. The tree then has a
 node per unit, with every ancestor present. The full-attention lookup matches
 full A blocks from the start, then the highest partial entry inside the next
-block, so a hit at unit ``u`` in A block ``k`` needs the full A blocks before
-``k`` and, inside ``k``, the full block or a partial entry at or past ``u``;
-an eagle A group matches one unit past the hit and drops it, so it needs that
-for ``u + 1``. States and W blocks hit as above with units for blocks.
+block, so a hit at unit `u` in A block `k` needs the full A blocks before
+`k` and, inside `k`, the full block or a partial entry at or past `u`.
+States and W blocks hit as above with units for blocks.
 
 A state is usable as before (states and windows only): the A entry inside its
 block usually arrives later (the next chunk or turn fills the block), so its
-absence does not make the state dead, as with the eagle next block. Hence an
-A entry ending at unit ``x`` of block ``k`` is kept while a usable state needs
-it: one at a unit in ``[start(k), x]`` on its chain (one unit earlier for
-eagle groups), or, for a full block, anywhere below it. Losing a full A block
-kills everything below it; losing a partial entry kills nothing.
+absence does not make the state dead. Hence an A entry ending at unit `x` of
+block `k` is kept while a usable state needs it: one at a unit in
+`[start(k), x]` on its chain, or, for a full block, anywhere below it. Losing
+a full A block kills everything below it; losing a partial entry kills
+nothing.
 
 Hooks are called by BlockPool while it mutates its queues, so they only record
-work (and update counts); ``drain`` frees the dead entries at a safe point.
+work (and update counts); `drain` frees the dead entries at a safe point.
 """
 
 import time
@@ -86,6 +77,7 @@ from typing import TYPE_CHECKING
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashWithGroupId,
     get_block_hash,
     get_group_id,
     make_block_hash_with_group_id,
@@ -99,7 +91,7 @@ logger = init_logger(__name__)
 # Seconds between two log lines with the freed counts.
 _LOG_INTERVAL_S = 60.0
 
-# Indices into ``DeadEntryTracker.num_freed``.
+# Indices into `DeadEntryTracker.num_freed`.
 FREED_ATTN, FREED_STATE, FREED_SWA = 0, 1, 2
 
 
@@ -114,29 +106,26 @@ class DeadEntryTracker:
         attn_group_ids: int | Iterable[int],
         state_group_ids: int | Iterable[int],
         swa_window_blocks: dict[int, int] | None = None,
-        eagle_group_ids: Iterable[int] = (),
         attn_block_units: dict[int, int] | None = None,
         ghost_lookup_group_ids: Iterable[int] | None = None,
         ghost_capacity: int | None = None,
     ):
-        """Track the given groups of ``block_pool``.
+        """Track the given groups of `block_pool`.
 
         Args:
             block_pool: The pool all tracked groups allocate from.
             attn_group_ids: Full-attention groups.
             state_group_ids: Mamba groups (align mode).
             swa_window_blocks: Sliding-window groups, each with the number of
-                contiguous blocks a hit needs (``cdiv(window - 1,
-                block_size)``).
-            eagle_group_ids: Full-attention or sliding-window groups that
-                drop one matched block (one unit if fine-grained) for EAGLE.
+                contiguous blocks a hit needs (`cdiv(window - 1,
+                block_size)`).
             attn_block_units: Fine-grained (partial) hash hits: the block size
                 of every full-attention group in hash blocks (units). Sliding-
                 window groups then hash at their block size. None: every
                 group hashes at its block size and hits are block-aligned.
             ghost_lookup_group_ids: The full-attention groups the
                 coordinator looks up first, whose match sets the shared-prefix
-                junction (``ghost_attention_hit``); defaults to every
+                junction (`ghost_attention_hit`); defaults to every
                 full-attention group.
             ghost_capacity: Freed A entries kept for junction detection;
                 defaults to the pool's number of blocks.
@@ -148,8 +137,6 @@ class DeadEntryTracker:
         self.swa_window_blocks = dict(swa_window_blocks or {})
         assert self.attn and self.states
         assert all(n >= 1 for n in self.swa_window_blocks.values())
-        self.eagle = frozenset(eagle_group_ids)
-        assert self.eagle <= set(self.attn) | set(self.swa_window_blocks)
         self.fine_grained = attn_block_units is not None
         self.attn_block_units = dict(attn_block_units or {})
         self.ghost_lookup = tuple(
@@ -159,8 +146,8 @@ class DeadEntryTracker:
         if self.fine_grained:
             assert set(self.attn_block_units) == set(self.attn)
             assert all(n >= 1 for n in self.attn_block_units.values())
-        # Units below a state whose A entries it may need (its block, or with
-        # eagle the block of the next unit): bounds the recheck when it goes.
+        # Units below a state whose A entries it may need (its block): bounds
+        # the recheck when it goes.
         self._max_block_units = max(self.attn_block_units.values(), default=1)
         # The longest window, in blocks.
         self._max_window = max(self.swa_window_blocks.values(), default=1)
@@ -179,12 +166,12 @@ class DeadEntryTracker:
         self.swa_count: dict[int, defaultdict[BlockHash, int]] = {
             g: defaultdict(int) for g in self.swa_window_blocks
         }
-        # Hashes with a usable state, counted in ``live_below`` of their
+        # Hashes with a usable state, counted in `live_below` of their
         # ancestors.
         self.counted: set[BlockHash] = set()
         # Usable states in the subtree of a node, the node included.
         self.live_below: defaultdict[BlockHash, int] = defaultdict(int)
-        # Work recorded by the hooks. ``_killed``: (node, group) of full A
+        # Work recorded by the hooks. `_killed`: (node, group) of full A
         # blocks lost.
         self._killed: deque[tuple[BlockHash, int]] = deque()
         self._unsupported: deque[BlockHash] = deque()
@@ -200,7 +187,7 @@ class DeadEntryTracker:
         # again.
         self.broken: dict[BlockHash, set[int]] = {}
         # A entries (hash with group id) freed as dead, for junction detection.
-        self.ghost: OrderedDict[BlockHash, None] = OrderedDict()
+        self.ghost: OrderedDict[BlockHashWithGroupId, None] = OrderedDict()
         self.ghost_capacity = (
             block_pool.num_gpu_blocks if ghost_capacity is None else ghost_capacity
         )
@@ -210,8 +197,8 @@ class DeadEntryTracker:
 
     # ---- hooks (record only) -------------------------------------------
     def on_insert(self, group_id: int, block_hashes: Sequence[BlockHash], unit: int):
-        """``block_hashes[unit]`` (a request's hashes, one per hash block)
-        was cached in ``group_id``."""
+        """`block_hashes[unit]` (a request's hashes, one per hash block)
+        was cached in `group_id`."""
         if (
             group_id not in self.attn_count
             and group_id not in self.state_count
@@ -249,7 +236,7 @@ class DeadEntryTracker:
                 self._recount(node)
 
     def on_remove(self, group_id: int, block_hash: BlockHash, rekey: bool = False):
-        """A cache entry went away; ``rekey`` if its block was re-keyed at a
+        """A cache entry went away; `rekey` if its block was re-keyed at a
         longer prefix of the same contents (a partial entry promoted)."""
         if block_hash not in self.parent:
             return
@@ -262,7 +249,7 @@ class DeadEntryTracker:
             if counts[block_hash] <= 0:
                 del counts[block_hash]
                 # The hash no longer marks a shared prefix. (A freed copy is
-                # added back by ``_free``.)
+                # added back by `_free`.)
                 self.ghost.pop(
                     make_block_hash_with_group_id(block_hash, group_id), None
                 )
@@ -306,7 +293,6 @@ class DeadEntryTracker:
             self.attn,
             self.states,
             self.swa_window_blocks,
-            self.eagle,
             self.attn_block_units if self.fine_grained else None,
             self.ghost_lookup,
             self.ghost_capacity,
@@ -351,7 +337,7 @@ class DeadEntryTracker:
             del counts[block_hash]
             if not rekey:
                 # Evicted: the hash no longer marks a shared prefix. (A freed
-                # copy is added back by ``_free``.)
+                # copy is added back by `_free`.)
                 self.ghost.pop(
                     make_block_hash_with_group_id(block_hash, group_id), None
                 )
@@ -382,9 +368,6 @@ class DeadEntryTracker:
                 self._swa_check.append(block_hash)
 
     # ---- tree helpers ----------------------------------------------------
-    def _has_attn(self, node: BlockHash) -> bool:
-        return all(c.get(node) for c in self.attn_count.values())
-
     def _any_attn(self, node: BlockHash) -> bool:
         return any(c.get(node) for c in self.attn_count.values())
 
@@ -401,24 +384,9 @@ class DeadEntryTracker:
     def _holds_anything(self, node: BlockHash) -> bool:
         return self._any_attn(node) or self._any_state(node) or self._any_swa(node)
 
-    def _is_eagle_child(self, node: BlockHash) -> bool:
-        """``node`` is the next block a hit at its parent's usable state
-        needs: it is cached in every eagle group."""
-        if not self.eagle:
-            return False
-        parent = self.parent.get(node)
-        if parent is None or parent not in self.counted:
-            return False
-        return all(
-            (self.attn_count[g] if g in self.attn_count else self.swa_count[g]).get(
-                node
-            )
-            for g in self.eagle
-        )
-
     def _window_complete(self, node: BlockHash) -> bool:
-        """Every W group has the blocks of the window ending at ``node``:
-        ``node`` and its ancestors, ``window`` blocks in all, or up to the
+        """Every W group has the blocks of the window ending at `node`:
+        `node` and its ancestors, `window` blocks in all, or up to the
         start of the sequence."""
         for group_id, window in self.swa_window_blocks.items():
             counts = self.swa_count[group_id]
@@ -437,7 +405,7 @@ class DeadEntryTracker:
         return True
 
     def _usable(self, node: BlockHash) -> bool:
-        """A hit can end at ``node`` (given its A prefix)."""
+        """A hit can end at `node` (given its A prefix)."""
         return (
             self._has_state(node)
             and self._window_complete(node)
@@ -452,7 +420,7 @@ class DeadEntryTracker:
         return False
 
     def _break(self, root: BlockHash, group_id: int, nodes: list[BlockHash]) -> None:
-        """``root`` lost its A block in ``group_id``: the states at and below
+        """`root` lost its A block in `group_id`: the states at and below
         it stop counting, so their blocks are freed once released."""
         self.counted.difference_update(nodes)
         num_live = self.live_below.get(root, 0)
@@ -463,7 +431,7 @@ class DeadEntryTracker:
         self.broken.setdefault(root, set()).add(group_id)
 
     def _maybe_repair(self, node: BlockHash, group_id: int) -> None:
-        """An A block of ``group_id`` was cached at ``node``: if that is the
+        """An A block of `group_id` was cached at `node`: if that is the
         last one it lost, its subtree can hit again."""
         lost = self.broken.get(node)
         if lost is None:
@@ -482,49 +450,43 @@ class DeadEntryTracker:
         elif not usable and node in self.counted:
             self.counted.discard(node)
             self._add_live(node, -1)
-            # Its states are now dead, and so may be its A prefix, the W
-            # blocks of its window and its children's eagle blocks.
+            # Its states are now dead, and so may be its A prefix and the W
+            # blocks of its window.
             self._unsupported.append(node)
             if self.swa_window_blocks:
                 self._swa_check.extend(self._ancestors(node, self._max_window))
-            if self.eagle:
-                children = self.children.get(node, ())
-                self._unsupported.extend(children)
-                self._swa_check.extend(children)
             if self.fine_grained:
-                # A entries inside its block (eagle: the next unit's block)
-                # that only it needed.
+                # A entries inside its block that only it needed.
                 self._attn_check.extend(
                     self._window_owners(node, self._max_block_units + 1)
                 )
 
     def _is_full(self, node: BlockHash, group_id: int) -> bool:
-        """``node`` ends an A block of ``group_id`` (fine-grained)."""
+        """`node` ends an A block of `group_id` (fine-grained)."""
         return (self.unit[node] + 1) % self.attn_block_units[group_id] == 0
 
     def _attn_needed(self, node: BlockHash, group_id: int) -> bool:
-        """Fine-grained: a usable state needs the A entry of ``group_id`` at
-        ``node``, the end of a full block or a partial entry inside block
-        ``k``. A hit at unit ``u`` (``u + 1`` for eagle groups) inside ``k``
-        is served by the full block or a partial entry at or past it, and a
-        hit past ``k`` needs the full block."""
+        """Fine-grained: a usable state needs the A entry of `group_id` at
+        `node`, the end of a full block or a partial entry inside block
+        `k`. A hit at unit `u` inside `k` is served by the full block or
+        a partial entry at or past it, and a hit past `k` needs the full
+        block."""
         unit = self.unit[node]
         units = self.attn_block_units[group_id]
-        shift = 1 if group_id in self.eagle else 0
         if (unit + 1) % units == 0 and self.live_below.get(node, 0):
             return True
-        # A usable state on its chain at a unit in [start(k), unit], shifted.
-        low, high = unit - unit % units - shift, unit - shift
+        # A usable state on its chain at a unit in [start(k), unit].
+        low = unit - unit % units
         cur: BlockHash | None = node
         while cur is not None and unit >= low:
-            if unit <= high and cur in self.counted:
+            if cur in self.counted:
                 return True
             cur = self.parent.get(cur)
             unit -= 1
         return False
 
     def _ancestors(self, node: BlockHash, n: int) -> list[BlockHash]:
-        """``node`` and up to ``n - 1`` of its ancestors."""
+        """`node` and up to `n - 1` of its ancestors."""
         out: list[BlockHash] = []
         cur: BlockHash | None = node
         while cur is not None and cur in self.parent and len(out) < n:
@@ -533,8 +495,8 @@ class DeadEntryTracker:
         return out
 
     def _window_owners(self, node: BlockHash, window: int) -> list[BlockHash]:
-        """Nodes whose window of ``window`` blocks contains ``node``: ``node``
-        and its descendants less than ``window`` levels below it."""
+        """Nodes whose window of `window` blocks contains `node`: `node`
+        and its descendants less than `window` levels below it."""
         out = [node]
         frontier = [node]
         for _ in range(window - 1):
@@ -545,14 +507,7 @@ class DeadEntryTracker:
         return out
 
     def _swa_needed(self, node: BlockHash, group_id: int) -> bool:
-        """A usable state has ``node`` in its window of ``group_id``, or
-        needs it as its next block (eagle groups)."""
-        if group_id in self.eagle and (
-            self.parent.get(node) in self.counted
-            if self.fine_grained
-            else self._is_eagle_child(node)
-        ):
-            return True
+        """A usable state has `node` in its window of `group_id`."""
         return any(
             owner in self.counted
             for owner in self._window_owners(node, self.swa_window_blocks[group_id])
@@ -563,14 +518,14 @@ class DeadEntryTracker:
             if counts.get(node):
                 self._free(g, node)
 
-    def _free_attn(self, node: BlockHash, keep_eagle: bool = False) -> None:
+    def _free_attn(self, node: BlockHash) -> None:
         for g, counts in self.attn_count.items():
-            if counts.get(node) and not (keep_eagle and g in self.eagle):
+            if counts.get(node):
                 self._free(g, node)
 
-    def _free_swa(self, node: BlockHash, keep_eagle: bool = False) -> None:
+    def _free_swa(self, node: BlockHash) -> None:
         for g, counts in self.swa_count.items():
-            if counts.get(node) and not (keep_eagle and g in self.eagle):
+            if counts.get(node):
                 self._free(g, node)
 
     def _add_live(self, node: BlockHash | None, delta: int):
@@ -588,7 +543,7 @@ class DeadEntryTracker:
             stack.extend(self.children.get(node, ()))
 
     def _top_unsupported(self, node: BlockHash) -> BlockHash | None:
-        """Highest ancestor-or-self of ``node`` with no usable state below it."""
+        """Highest ancestor-or-self of `node` with no usable state below it."""
         if self.live_below.get(node, 0):
             return None
         while True:
@@ -626,7 +581,7 @@ class DeadEntryTracker:
     def _prune(self, nodes: list[BlockHash]) -> None:
         """Drop the nodes of a just-freed subtree that hold nothing any more.
 
-        ``nodes`` is in preorder, so walking it backwards visits children
+        `nodes` is in preorder, so walking it backwards visits children
         first. Without this, every freed descendant's queued event would walk
         the remaining subtree again: quadratic in the chain length. Nodes
         still cached (e.g. held by a running request) stay.
@@ -657,7 +612,7 @@ class DeadEntryTracker:
                     self.num_freed[FREED_SWA] += 1
 
     def _free_fine(self, group_id: int, block_hash: BlockHash) -> None:
-        """Fine-grained ``_free``. A block can hold several entries (a full A
+        """Fine-grained `_free`. A block can hold several entries (a full A
         block also keyed at a partial boundary inside it, by a request whose
         prompt ends there); it is freed only once all of them are dead."""
         key = make_block_hash_with_group_id(block_hash, group_id)
@@ -679,7 +634,7 @@ class DeadEntryTracker:
             else:
                 self.num_freed[FREED_SWA] += 1
 
-    def _add_ghosts(self, keys: Iterable[BlockHash]) -> None:
+    def _add_ghosts(self, keys: Iterable[BlockHashWithGroupId]) -> None:
         for key in keys:
             self.ghost[key] = None
             self.ghost.move_to_end(key)
@@ -706,22 +661,20 @@ class DeadEntryTracker:
             return
         for node in nodes:
             self._free_states(node)
-            # A usable parent's hit still needs this block in the eagle groups.
-            keep_eagle = self._is_eagle_child(node)
-            self._free_attn(node, keep_eagle)
-            self._free_swa(node, keep_eagle)
+            self._free_attn(node)
+            self._free_swa(node)
         parent = self.parent.get(top)
         self._prune(nodes)
         if parent is not None and parent in self.parent:
             # The subtree may have held the last usable state below
-            # ``parent``; the freed states' own events were dropped with
+            # `parent`; the freed states' own events were dropped with
             # their pruned nodes.
             self._unsupported.append(parent)
             if self.swa_window_blocks:
                 self._swa_check.extend(self._ancestors(parent, self._max_window))
 
     def _free_subtree_fine(self, top: BlockHash, nodes: list[BlockHash]) -> None:
-        """Fine-grained ``_free_subtree``: the subtree's states, then the A
+        """Fine-grained `_free_subtree`: the subtree's states, then the A
         and W entries no usable state (above it) needs."""
         for node in nodes:
             self._free_states(node)
@@ -781,7 +734,7 @@ class DeadEntryTracker:
                         self._free_states(node)
                     top = self._top_unsupported(node)
                     if top is not None:
-                        # No usable state at or below ``top``: none of its
+                        # No usable state at or below `top`: none of its
                         # blocks can ever hit.
                         self._free_subtree(top, list(self._subtree(top)))
                     continue
@@ -820,16 +773,13 @@ class DeadEntryTracker:
         self, block_hashes: Sequence[BlockHash], max_length: int
     ) -> int:
         """Tokens the coordinator's first full-attention lookup
-        (``FullAttentionManager.find_longest_cache_hit``) would match had dead
+        (`FullAttentionManager.find_longest_cache_hit`) would match had dead
         A entries not been freed, counting cached and freed entries."""
         if not self.ghost:
             return 0
         hash_block_size = self.block_pool.hash_block_size
         units = self.attn_block_units.get(self.ghost_lookup[0], 1)
-        eagle = self.ghost_lookup[0] in self.eagle
         num_units = len(block_hashes)
-        if eagle:
-            max_length = min(max_length + hash_block_size, num_units * hash_block_size)
 
         def matched(idx: int) -> bool:
             block_hash = block_hashes[idx]
@@ -852,6 +802,4 @@ class DeadEntryTracker:
                 if matched(idx):
                     hit = idx + 1
                     break
-        if eagle and hit:
-            hit -= 1
         return hit * hash_block_size

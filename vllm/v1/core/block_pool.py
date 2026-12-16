@@ -696,7 +696,7 @@ class BlockPool:
         block: KVCacheBlock,
         num_tokens: int | None,
     ) -> bool:
-        """Key ``block`` under ``block_hash_with_group_id``. Returns False if
+        """Key `block` under `block_hash_with_group_id`. Returns False if
         it already was."""
         if block.block_hash is None:
             # A block without a hash has no entries in the cache yet.
@@ -917,11 +917,11 @@ class BlockPool:
             pool.free_blocks(blocks)
 
     def cached_blocks_for(self, key: BlockHashWithGroupId) -> list[KVCacheBlock]:
-        """Blocks cached under ``key`` (usually one)."""
+        """Blocks cached under `key` (usually one)."""
         return self.cached_block_hash_to_block.get_all_blocks(key)
 
     def cached_block_keys(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
-        """Every key ``block`` is cached under (a partial entry can share a
+        """Every key `block` is cached under (a partial entry can share a
         block with its full one)."""
         if block.block_hash is None:
             return []

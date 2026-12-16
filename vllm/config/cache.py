@@ -353,10 +353,9 @@ class CacheConfig:
     full-attention prefix lost a block, a full-attention block with no cached
     state at or below it, and a sliding-window block outside the window of
     every such state. Applies to hybrid models whose prefix-cached groups are
-    full attention, Mamba in "align" mode and optionally sliding window, in one
-    block pool, hashed at their block size or with fine-grained (partial)
-    prefix-cache hits (without context parallelism); EAGLE block drops are
-    supported on the attention groups. Not used on a node that consumes KV
+    full attention, Mamba and optionally sliding window, in one block pool,
+    hashed at their block size or with fine-grained (partial) prefix-cache hits
+    (without context parallelism). Not used on a node that consumes KV
     through a connector that completes full-attention-only local hits (NIXL,
     Mooncake, MoRIIO). Other setups run without it (with a warning)."""
     replayssm_buffer_len: int = Field(default=16, gt=0)

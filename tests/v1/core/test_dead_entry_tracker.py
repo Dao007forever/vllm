@@ -79,8 +79,8 @@ def cache_state(pool, request, idx, group=STATE):
 
 
 def run(pool, tracker, request, num_blocks, state_at, hit=None):
-    """Cache ``num_blocks`` attention blocks of ``request`` (reusing the
-    blocks of ``hit`` for its first blocks) and states at ``state_at``; then
+    """Cache `num_blocks` attention blocks of `request` (reusing the
+    blocks of `hit` for its first blocks) and states at `state_at`; then
     free everything as a finished request would."""
     hit = hit or []
     pool.touch(hit)
@@ -286,22 +286,17 @@ def hybrid_config(
     sliding_window: int | None = None,
     num_attn_groups: int = 1,
     chunked_local: bool = False,
-    eagle: str | None = None,
     attn_block_size: int | None = None,
     swa_block_size: int | None = None,
     distinct_attn: bool = False,
 ):
     """Three Mamba groups (align mode) and one full-attention group, the
     layout vLLM gives Qwen3-Next; optionally more full-attention groups, a
-    sliding-window group of ``sliding_window`` tokens, or a chunked-local
-    group (a layout the tracker does not support). ``eagle`` marks the
-    groups holding EAGLE draft layers: "attn" (the target's attention group,
-    as with an MTP layer), "draft" (an extra full-attention group), "swa"
-    (the sliding-window group) or "mamba" (unsupported). Full-attention and
-    sliding-window groups use ``block_size`` unless given their own. With
-    ``distinct_attn`` the extra full-attention groups have another layout, so
-    they are looked up separately from the first one (and do not share its
-    EAGLE drop)."""
+    sliding-window group of `sliding_window` tokens, or a chunked-local
+    group (a layout the tracker does not support). Full-attention and
+    sliding-window groups use `block_size` unless given their own. With
+    `distinct_attn` the extra full-attention groups have half the block
+    size, so they are looked up separately from the first one."""
     attn = AttentionSpec(
         block_size=attn_block_size or block_size,
         num_kv_heads=1,
@@ -318,12 +313,14 @@ def hybrid_config(
     groups = [
         new_kv_cache_group(
             [f"mamba{i}"],
-            mamba_layer(mamba, mamba_cache_mode="align", num_speculative_blocks=0),
+            mamba_layer(mamba, enable_prefix_caching=True, num_speculative_blocks=0),
         )
         for i in range(NUM_STATE_GROUPS)
     ]
     groups.append(new_kv_cache_group(["attn"], full_layer(attn)))
-    other_attn = replace(attn, head_size=2) if distinct_attn else attn
+    other_attn = (
+        replace(attn, block_size=attn.block_size // 2) if distinct_attn else attn
+    )
     for i in range(1, num_attn_groups):
         groups.append(new_kv_cache_group([f"attn{i}"], full_layer(other_attn)))
     if sliding_window is not None:
@@ -334,16 +331,6 @@ def hybrid_config(
         groups.append(
             new_kv_cache_group(["local"], chunked_local_layer(attn, 4 * block_size))
         )
-    if eagle == "draft":
-        groups.append(new_kv_cache_group(["draft"], full_layer(attn)))
-    if eagle is not None:
-        index = {
-            "attn": NUM_STATE_GROUPS,
-            "draft": len(groups) - 1,
-            "swa": len(groups) - 1,
-            "mamba": 0,
-        }[eagle]
-        groups[index] = replace(groups[index], is_eagle_group=True)
     return KVCacheConfig(
         num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
     )
@@ -358,17 +345,14 @@ def make_manager(
     sliding_window: int | None = None,
     num_attn_groups: int = 1,
     chunked_local: bool = False,
-    eagle: str | None = None,
     block_size: int = MANAGER_BLOCK_SIZE,
     attn_block_size: int | None = None,
     distinct_attn: bool = False,
     **kwargs,
 ) -> KVCacheManager:
-    """Hashes at ``MANAGER_BLOCK_SIZE``: a larger Mamba ``block_size`` turns on
+    """Hashes at `MANAGER_BLOCK_SIZE`: a larger Mamba `block_size` turns on
     fine-grained (partial) hash hits; the sliding-window group then uses the
     hash block size (the only one at which partial hits stay on)."""
-    if eagle is not None:
-        kwargs["use_eagle"] = True
     return KVCacheManager(
         hybrid_config(
             num_blocks,
@@ -376,7 +360,6 @@ def make_manager(
             sliding_window=sliding_window,
             num_attn_groups=num_attn_groups,
             chunked_local=chunked_local,
-            eagle=eagle,
             attn_block_size=attn_block_size,
             swa_block_size=MANAGER_BLOCK_SIZE,
             distinct_attn=distinct_attn,
@@ -391,7 +374,7 @@ def make_manager(
 
 
 def serve(manager: KVCacheManager, request: Request) -> int:
-    """Prefill ``request`` in one step and finish it; returns its hit."""
+    """Prefill `request` in one step and finish it; returns its hit."""
     blocks, num_hit, _ = manager.get_computed_blocks(request)
     assert (
         manager.allocate_slots(request, request.num_tokens - num_hit, num_hit, blocks)
@@ -460,16 +443,6 @@ def test_flag_attaches_tracker_only_for_supported_layouts():
     # cdiv(2 * 16 - 1, 16) blocks before a hit.
     assert tracker.swa_window_blocks == {ATTN_GROUP + 2: 2}
 
-    # EAGLE drops on attention groups: supported.
-    manager = make_manager(
-        64, free_dead=True, sliding_window=2 * MANAGER_BLOCK_SIZE, eagle="swa"
-    )
-    assert manager.dead_tracker is not None
-    assert manager.dead_tracker.eagle == {ATTN_GROUP + 1}
-    # On a Mamba group (draft models have none): unsupported.
-    manager = make_manager(64, free_dead=True, eagle="mamba")
-    assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None
-
     # A chunked-local group: unsupported, runs without the tracker.
     manager = make_manager(64, free_dead=True, chunked_local=True)
     assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None
@@ -497,7 +470,7 @@ def test_flag_attaches_tracker_only_for_supported_layouts():
     )
     assert not manager.coordinator.enable_partial_hash_hits
     assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None
-    # Fine-grained with full attention looked up twice (two layouts): a later
+    # Fine-grained with full attention looked up twice (two block sizes): a later
     # lookup is capped inside a block by the first one's match, which the
     # tracker does not model.
     manager = make_manager(
@@ -586,7 +559,9 @@ def test_dead_attention_chain_is_freed_after_its_state_is_evicted(free_dead):
     num_uncached = next(i for i, b in enumerate(free_list) if b.block_hash)
 
     # A state of ``dead`` is evicted (e.g. a KV connector reported it).
-    state = pool.get_cached_block(dead.block_hashes[3], [0])[0]
+    cached_state = pool.get_cached_block(dead.block_hashes[3], [0])
+    assert cached_state is not None
+    state = cached_state[0]
     manager.evict_blocks({state.block_id})
     events = manager.take_events()
 
@@ -769,7 +744,7 @@ def _chunked_trace(
 ) -> list:
     """A random multi-turn workload with branches and chunked prefill (so
     sliding-window blocks are released while requests run); returns the hit
-    and shared-prefix junction of every request. With ``connector_lookup``,
+    and shared-prefix junction of every request. With `connector_lookup`,
     also the full-attention-only hit a KV connector with divergent local
     hybrid hits would be offered (the request then runs from the reconciled
     hit, as with no external tokens)."""
@@ -808,24 +783,17 @@ def _chunked_trace(
 
 
 # Block-aligned layouts the tracker supports: (sliding_window,
-# num_attn_groups, eagle, distinct_attn).
+# num_attn_groups, distinct_attn).
 SUPPORTED_LAYOUTS = [
-    (None, 2, None, False),
-    (2 * MANAGER_BLOCK_SIZE, 1, None, False),
-    (3 * MANAGER_BLOCK_SIZE + 5, 2, None, False),
-    # EAGLE: an MTP layer in the target's attention group, a separate
-    # full-attention draft, a sliding-window draft.
-    (None, 1, "attn", False),
-    (None, 1, "draft", False),
-    (2 * MANAGER_BLOCK_SIZE, 1, "swa", False),
-    # The first full-attention lookup drops a block for EAGLE, a second one
-    # (another layout) does not.
-    (None, 2, "attn", True),
+    (None, 1, False),
+    (None, 2, False),
+    (2 * MANAGER_BLOCK_SIZE, 1, False),
+    (3 * MANAGER_BLOCK_SIZE + 5, 2, False),
 ]
 
 
 def assert_never_frees_an_entry_that_could_hit(
-    seed: int, chunk_blocks: int, sliding_window, num_attn_groups, eagle, distinct_attn
+    seed: int, chunk_blocks: int, sliding_window, num_attn_groups, distinct_attn
 ) -> list[int]:
     """Without memory pressure LRU never evicts, so every entry the tracker
     frees is one LRU would have kept: if any of them could serve a hit, a
@@ -834,7 +802,6 @@ def assert_never_frees_an_entry_that_could_hit(
     kwargs = dict(
         sliding_window=sliding_window,
         num_attn_groups=num_attn_groups,
-        eagle=eagle,
         distinct_attn=distinct_attn,
         enable_kv_cache_events=True,
     )
@@ -852,42 +819,18 @@ def assert_never_frees_an_entry_that_could_hit(
 
 
 @pytest.mark.parametrize(
-    "sliding_window,num_attn_groups,eagle,distinct_attn", SUPPORTED_LAYOUTS
+    "sliding_window,num_attn_groups,distinct_attn", SUPPORTED_LAYOUTS
 )
 def test_never_frees_an_entry_that_could_hit(
-    sliding_window, num_attn_groups, eagle, distinct_attn
+    sliding_window, num_attn_groups, distinct_attn
 ):
     freed = assert_never_frees_an_entry_that_could_hit(
-        1, 3, sliding_window, num_attn_groups, eagle, distinct_attn
+        1, 3, sliding_window, num_attn_groups, distinct_attn
     )
     # The tracker had dead entries to free (attention past the last state;
     # window blocks).
     assert freed[0] > 0
     assert (freed[2] > 0) == (sliding_window is not None)
-
-
-def test_eagle_keeps_the_next_block_of_a_usable_state():
-    """With EAGLE, a hit at a state also needs its next block in the eagle
-    groups; that block is kept with no state below it, until the state goes."""
-    draft = 3
-    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=BLOCK_SIZE)
-    tracker = DeadEntryTracker(pool, (ATTN, draft), (STATE,), eagle_group_ids=(draft,))
-    pool.dead_tracker = tracker
-    request = make_request("a", list(range(6 * BLOCK_SIZE)))
-    attn = {g: cache_chain(pool, request, 6, g) for g in (ATTN, draft)}
-    state = cache_state(pool, request, 3)
-    for blocks in attn.values():
-        pool.free_blocks(reversed(blocks))
-    pool.free_blocks([state])
-    tracker.drain()
-    assert [cached(pool, request, i, ATTN) for i in range(6)] == [True] * 4 + [
-        False
-    ] * 2
-    assert [cached(pool, request, i, draft) for i in range(6)] == [True] * 5 + [False]
-    pool.evict_blocks({state.block_id})
-    tracker.drain()
-    assert not any(cached(pool, request, i, g) for i in range(6) for g in (ATTN, draft))
-    assert not tracker.parent
 
 
 # ---- fine-grained (partial) hash hits --------------------------------------
@@ -898,13 +841,12 @@ UNITS = 4
 FINE_BLOCK = UNITS * BLOCK_SIZE
 
 
-def make_fine_pool(eagle: bool = False):
+def make_fine_pool():
     pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=BLOCK_SIZE)
     tracker = DeadEntryTracker(
         pool,
         ATTN,
         (STATE,),
-        eagle_group_ids=(ATTN,) if eagle else (),
         attn_block_units={ATTN: UNITS},
         ghost_lookup_group_ids=(ATTN,),
     )
@@ -913,14 +855,14 @@ def make_fine_pool(eagle: bool = False):
 
 
 def fine_attn(pool, request, num_blocks):
-    """Full attention blocks ``0 .. num_blocks - 1``."""
+    """Full attention blocks `0 .. num_blocks - 1`."""
     blocks = pool.get_new_blocks(num_blocks)
     pool.cache_full_blocks(request, blocks, 0, num_blocks, FINE_BLOCK, ATTN)
     return blocks
 
 
 def fine_entry(pool, request, unit, group=ATTN, block=None):
-    """An entry ending at ``unit``: a partial attention block or a state."""
+    """An entry ending at `unit`: a partial attention block or a state."""
     block = block or pool.get_new_blocks(1)[0]
     pool.cache_partial_block(request, block, (unit + 1) * BLOCK_SIZE, group, FINE_BLOCK)
     return block
@@ -1041,44 +983,21 @@ def test_fine_block_keyed_twice_is_freed_with_its_last_entry():
     assert not tracker.parent
 
 
-def test_fine_eagle_needs_the_next_unit():
-    """An EAGLE group matches one unit past the hit: a hit at unit 9 needs
-    unit 10 covered, so the partial entry at 10 is kept and the one at 9 is
-    not; a state at the end of block 1 keeps entries in block 2."""
-    pool, tracker = make_fine_pool(eagle=True)
-    request = make_request("a", list(range(4 * FINE_BLOCK)))
-    blocks = fine_attn(pool, request, 2)
-    partials = [fine_entry(pool, request, u) for u in (9, 10)]
-    state = fine_entry(pool, request, 9, STATE)
-    release(pool, tracker, blocks + partials + [state])
-    assert fine_cached(pool, request, (3, 7, 9, 10)) == [True, True, False, True]
-    assert tracker.ghost_attention_hit(request.block_hashes, 4 * FINE_BLOCK) == (
-        10 * BLOCK_SIZE
-    )
-
-    pool, tracker = make_fine_pool(eagle=True)
-    blocks = fine_attn(pool, request, 2)
-    partials = [fine_entry(pool, request, u) for u in (8, 10)]
-    state = fine_entry(pool, request, 7, STATE)
-    release(pool, tracker, blocks + partials + [state])
-    assert fine_cached(pool, request, (3, 7, 8, 10)) == [True] * 4
-
-
 PARTIAL_BLOCK_SIZE = 4 * MANAGER_BLOCK_SIZE
 
 
-def _split_stub(manager: KVCacheManager, eagle: bool, chunk_tokens: int):
-    """``self`` for the real ``Scheduler._mamba_block_aligned_split``."""
+def _split_stub(manager: KVCacheManager, chunk_tokens: int):
+    """`self` for the real `Scheduler._mamba_block_aligned_split`."""
     partial = manager.coordinator.enable_partial_hash_hits
     return SimpleNamespace(
         cache_config=SimpleNamespace(block_size=PARTIAL_BLOCK_SIZE),
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        block_size=PARTIAL_BLOCK_SIZE,
         max_num_scheduled_tokens=chunk_tokens,
-        use_eagle=eagle,
-        use_eagle_block_drop=eagle,
         num_hash_lookahead_tokens=0,
         hash_block_size=MANAGER_BLOCK_SIZE,
         mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_alignment=None,
         mamba_partial_cache_hit=partial,
         mamba_shared_prefix_checkpoint=(
             partial and manager.mamba_shared_prefix_checkpoint
@@ -1087,14 +1006,14 @@ def _split_stub(manager: KVCacheManager, eagle: bool, chunk_tokens: int):
 
 
 def _partial_trace(
-    manager: KVCacheManager, seed: int, chunk_tokens: int, split: bool, eagle: bool
+    manager: KVCacheManager, seed: int, chunk_tokens: int, split: bool
 ) -> list:
-    """``_chunked_trace`` for fine-grained hits: prefill in chunks of
-    ``chunk_tokens``, ended where the scheduler's Mamba split ends them
-    (``split``) or exactly there (inside a block); the junction is handed to
+    """`_chunked_trace` for fine-grained hits: prefill in chunks of
+    `chunk_tokens`, ended where the scheduler's Mamba split ends them
+    (`split`) or exactly there (inside a block); the junction is handed to
     the request as the scheduler does, and half of the turns decode before
     the next one (filling and re-keying partial blocks)."""
-    stub = _split_stub(manager, eagle, chunk_tokens)
+    stub = _split_stub(manager, chunk_tokens)
     rng = random.Random(seed)
     out: list = []
     histories: dict[int, list[int]] = {}
@@ -1165,9 +1084,6 @@ def _forbid_lru_eviction(manager: KVCacheManager) -> None:
 PARTIAL_LAYOUTS = {
     "mamba+attn": dict(),
     "+swa": dict(sliding_window=40),
-    "eagle-attn": dict(eagle="attn"),
-    "eagle-draft": dict(eagle="draft"),
-    "eagle-swa": dict(sliding_window=40, eagle="swa"),
     "attn-at-hash-size": dict(attn_block_size=MANAGER_BLOCK_SIZE),
 }
 
@@ -1191,7 +1107,7 @@ def test_never_frees_an_entry_that_could_hit_partial(layout, chunk_tokens, split
 def assert_never_frees_an_entry_that_could_hit_partial(
     seed: int, layout: str, chunk_tokens: int, split: bool
 ) -> list[int]:
-    """``test_never_frees_an_entry_that_could_hit`` with fine-grained hits:
+    """`test_never_frees_an_entry_that_could_hit` with fine-grained hits:
     hash blocks of 16 tokens, Mamba (and attention) blocks of 64. Returns the
     tracker's freed counts."""
     kwargs = dict(
@@ -1199,7 +1115,6 @@ def assert_never_frees_an_entry_that_could_hit_partial(
         block_size=PARTIAL_BLOCK_SIZE,
         enable_kv_cache_events=True,
     )
-    eagle = "eagle" in kwargs
     off = make_manager(20_000, free_dead=False, **kwargs)
     on = make_manager(20_000, free_dead=True, **kwargs)
     assert on.coordinator.enable_partial_hash_hits
@@ -1207,13 +1122,11 @@ def assert_never_frees_an_entry_that_could_hit_partial(
     # (Partial entries are re-keyed, so BlockRemoved events do not show LRU
     # evictions here.)
     _forbid_lru_eviction(off)
-    trace_off = _partial_trace(off, seed, chunk_tokens, split, eagle)
-    trace_on = _partial_trace(on, seed, chunk_tokens, split, eagle)
+    trace_off = _partial_trace(off, seed, chunk_tokens, split)
+    trace_on = _partial_trace(on, seed, chunk_tokens, split)
     assert trace_on == trace_off
-    # Sanity: hits end inside blocks, and with EAGLE the junction is used.
+    # Sanity: hits end inside blocks.
     assert any(hit % PARTIAL_BLOCK_SIZE for hit, _ in trace_off)
-    if eagle:
-        assert any(boundary for _, boundary in trace_off)
     freed = on.dead_tracker.num_freed
     if not split:
         # Attention past the last state (chunk ends inside blocks cache no
@@ -1292,7 +1205,7 @@ def test_ghost_list_is_bounded_by_the_pool_size():
 
 def _hold_chain_and_lose_block(pool, tracker, request, lost: int):
     """A running request holds six attention blocks and a state at 4; a KV
-    connector reports attention block ``lost`` invalid."""
+    connector reports attention block `lost` invalid."""
     attn = pool.get_new_blocks(6)
     pool.cache_full_blocks(request, attn, 0, 6, BLOCK_SIZE, ATTN)
     state = cache_state(pool, request, 4)
