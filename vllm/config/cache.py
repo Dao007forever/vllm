@@ -347,6 +347,21 @@ class CacheConfig:
     where a sibling request was observed to resume -- instead of only at the
     prompt tail. Off by default; only takes effect with prefix caching enabled
     and a prefix match unit smaller than the Mamba block size."""
+    free_dead_prefix_entries: bool = False
+    """Free prefix-cache entries that can no longer serve a hit as soon as they
+    appear, instead of waiting for LRU to reach them: e.g. a Mamba state whose
+    full-attention prefix lost a block, a full-attention block with no cached
+    state at or below it, and a sliding-window block outside the window of
+    every such state. Applies to hybrid models whose prefix-cached groups are
+    plain full attention plus Mamba, sliding window or both, in one block pool
+    and hashed at their block size; fine-grained (partial) prefix-cache hits
+    are not supported. Without Mamba, a position's sliding-window blocks are
+    its state, and dense prefix-cache retention is not supported.
+    Other setups run without it (with a warning). Liveness is judged from this
+    node's cache only: on a node that consumes KV through a connector that
+    restores a missing Mamba state (NIXL, Mooncake, MoRIIO), attention past
+    the last local state is evicted first although the connector could
+    complete a hit on it."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -463,6 +478,7 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
+            "free_dead_prefix_entries",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

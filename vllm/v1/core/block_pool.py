@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -31,6 +31,9 @@ from vllm.v1.core.kv_cache_utils import (
     to_event_extra_keys,
 )
 from vllm.v1.request import Request
+
+if TYPE_CHECKING:
+    from vllm.v1.core.dead_entry_tracker import DeadEntryTracker
 
 logger = init_logger(__name__)
 
@@ -95,6 +98,24 @@ class BlockHashToBlockMap:
             if len(dup_ids) == 1:
                 del self._dup_ids[key]
         return self._blocks[block_id]
+
+    def get_all_blocks(self, key: BlockHashWithGroupId) -> list[KVCacheBlock]:
+        """All blocks cached under the given block hash key."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is not None:
+            return [self._blocks[block_id] for block_id in dup_ids]
+        block_id = self._cache.get(key)
+        return [] if block_id is None else [self._blocks[block_id]]
+
+    def tables(
+        self,
+    ) -> tuple[
+        Mapping[BlockHashWithGroupId, int],
+        Mapping[BlockHashWithGroupId, Collection[int]],
+    ]:
+        """Read-only views of the live key -> block id and key -> all block ids
+        (keys cached by several blocks) tables, for lookups on hot paths."""
+        return self._cache, self._dup_ids
 
     def __len__(self) -> int:
         return len(self._cache)
@@ -175,6 +196,11 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Optional DeadEntryTracker (--free-dead-prefix-entries), set by the
+        # KV cache coordinator. Its hooks only record events.
+        self.dead_tracker: DeadEntryTracker | None = None
+        # Set while cache entries move between blocks (not an eviction).
+        self._suppress_tracker = False
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -267,6 +293,9 @@ class BlockPool:
         )
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
+        tracker = self.dead_tracker
+        if tracker is not None and not tracker.watches_inserts(kv_cache_group_id):
+            tracker = None
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix caching.
@@ -287,13 +316,20 @@ class BlockPool:
                 )
                 removed_hashes = self._remove_cached_block_hashes(blk)
                 self._emit_block_removed_events(removed_hashes)
-            self._insert_block_hash(
+            inserted = self._insert_block_hash(
                 block_hash_with_group_id,
                 blk,
                 num_tokens=num_hash_tokens,
             )
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
+            if inserted and tracker is not None:
+                # Keyed by the hash of its last hash block.
+                tracker.on_insert(
+                    kv_cache_group_id,
+                    request.block_hashes,
+                    num_hash_tokens // self.hash_block_size - 1,
+                )
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
@@ -542,13 +578,19 @@ class BlockPool:
         ):
             removed_hashes = self._remove_cached_block_hashes(block)
             self._emit_block_removed_events(removed_hashes)
-        self._insert_block_hash(
+        inserted = self._insert_block_hash(
             block_hash_with_group_id,
             block,
             num_tokens=num_hash_blocks * self.hash_block_size,
         )
         if newly_populated:
             self._unmaterialized_block_ids.add(block.block_id)
+        if inserted and self.dead_tracker is not None:
+            # At a hash-block boundary, a partial entry keys the same chain
+            # hash a full block there would.
+            self.dead_tracker.on_insert(
+                kv_cache_group_id, request.block_hashes, num_hash_blocks - 1
+            )
         if self.enable_kv_cache_events and not already_cached:
             parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
                 request, num_tokens
@@ -638,6 +680,8 @@ class BlockPool:
                 is not None
             ):
                 removed_hashes.append(block_hash)
+                if self.dead_tracker is not None and not self._suppress_tracker:
+                    self.dead_tracker.on_remove(block_hash)
         block.reset_hash()
         return removed_hashes
 
@@ -661,7 +705,9 @@ class BlockPool:
         block_hash_with_group_id: BlockHashWithGroupId,
         block: KVCacheBlock,
         num_tokens: int | None,
-    ) -> None:
+    ) -> bool:
+        """Key `block` under `block_hash_with_group_id`. Returns False if
+        it already was."""
         if block.block_hash is None:
             # A block without a hash has no entries in the cache yet.
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
@@ -671,12 +717,13 @@ class BlockPool:
                 block_hash_with_group_id, block.block_id
             )
         ):
-            return
+            return False
         else:
             self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        return True
 
     def move_block_hashes(
         self,
@@ -692,7 +739,12 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
-        moved_hashes = self._remove_cached_block_hashes(src_block)
+        # The entries move, they are not evicted.
+        self._suppress_tracker = True
+        try:
+            moved_hashes = self._remove_cached_block_hashes(src_block)
+        finally:
+            self._suppress_tracker = False
         for block_hash in moved_hashes:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
@@ -721,8 +773,11 @@ class BlockPool:
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
+            tracker = self.dead_tracker
             if self.metrics_collector:
                 for block in ret:
+                    if tracker is not None and block.block_hash is not None:
+                        tracker.on_lru_evict(block)
                     self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
@@ -731,6 +786,8 @@ class BlockPool:
                 for block in ret:
                     # Most blocks were never cached, so skip the call when possible.
                     if block.block_hash is not None:
+                        if tracker is not None:
+                            tracker.on_lru_evict(block)
                         self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
@@ -770,8 +827,9 @@ class BlockPool:
         self.free_block_queue.append_n(released)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
-        """Deprioritize free blocks so they are evicted after uncached blocks
-        but before normal LRU-cached blocks, in FIFO order.
+        """Deprioritize free blocks belonging to this pool so they are evicted
+        after uncached blocks but before normal LRU-cached blocks, in FIFO
+        order.
 
         Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
         left unchanged.
@@ -830,18 +888,13 @@ class BlockPool:
         """Return whether a block can be mutated by its sole owner."""
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
 
-    def free_blocks(
-        self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False
-    ) -> None:
+    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         """Free a list of blocks. The blocks should be ordered by their
         eviction priority, where the first block will be evicted first.
 
         Args:
             ordered_blocks: A list of blocks to free ordered by their eviction
                 priority.
-            evict_first: Also put freed cached blocks at the front of the free
-                queue, so they are evicted before other cached blocks. For
-                blocks whose contents another tier already holds.
 
         """
         # Identify blocks with hash (LRU cache) and without it (never match APC)
@@ -858,20 +911,91 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
-                if block.block_hash is None or not self.enable_caching or evict_first:
-                    # LIFO reuse of non-cached blocks for better GPU locality,
-                    # and of cached ones when asked to evict them first.
+                if block.block_hash is None or not self.enable_caching:
+                    # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
                 else:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
+        if self.dead_tracker is not None and blocks_to_evict_last:
+            self.dead_tracker.on_release(blocks_to_evict_last)
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
         for pool, blocks in other_pools.items():
-            pool.free_blocks(blocks, evict_first=evict_first)
+            pool.free_blocks(blocks)
+
+    def cached_blocks_for(self, key: BlockHashWithGroupId) -> list[KVCacheBlock]:
+        """Blocks cached under `key` (usually one)."""
+        return self.cached_block_hash_to_block.get_all_blocks(key)
+
+    def cached_block_keys(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
+        """Every key `block` is cached under (a partial entry can share a
+        block with its full one)."""
+        if block.block_hash is None:
+            return []
+        return [
+            block.block_hash,
+            *self.cached_block_hashes_by_block.get(block.block_id, ()),
+        ]
+
+    def drop_cached_block(self, block: KVCacheBlock) -> bool:
+        """Evict a cached block that no request holds and move it to the
+        front of the free queue, so it is reused before any other cached
+        block is evicted. Used by the DeadEntryTracker for entries that can
+        no longer serve a hit.
+
+        Returns False (and does nothing) if the block is in use or uncached.
+        """
+        if block.ref_cnt != 0 or block.block_hash is None or block.is_null:
+            return False
+        # Emits BlockRemoved events and closes the block's residency metrics,
+        # as an LRU eviction would.
+        self._maybe_evict_cached_block(block)
+        if block.block_id not in self._reuse_watchers:
+            # Blocks still being read (``unpin_blocks``) keep their place.
+            self.free_block_queue.remove(block)
+            self.free_block_queue.prepend_n([block])
+        return True
+
+    def queue_cached_blocks_first(
+        self, blocks: list[KVCacheBlock]
+    ) -> list[KVCacheBlock]:
+        """Move cached blocks that no request holds ahead of every LRU-cached
+        block, behind the uncached ones (the `deprioritize_blocks` zone),
+        keeping their cache entries: they are evicted, in order, before any
+        other cached block and stay findable until then. Used by the
+        DeadEntryTracker for entries that can no longer serve a hit.
+
+        Blocks in use, uncached, or still being read (`unpin_blocks`) are
+        skipped. Returns the moved blocks.
+        """
+        moved = [
+            block
+            for block in blocks
+            if block.ref_cnt == 0
+            and block.block_hash is not None
+            and not block.is_null
+            and block.block_id not in self._reuse_watchers
+        ]
+        for block in moved:
+            self.free_block_queue.remove(block)
+        self.free_block_queue.insert_before_cached(moved)
+        return moved
+
+    def requeue_cached_block_last(self, block: KVCacheBlock) -> bool:
+        """Move a cached block that no request holds to the back of the free
+        queue (LRU evicts it last). Undoes `queue_cached_blocks_first` for an
+        entry that can serve a hit again."""
+        if block.ref_cnt != 0 or block.block_hash is None or block.is_null:
+            return False
+        if block.block_id in self._reuse_watchers:
+            return False
+        self.free_block_queue.remove(block)
+        self.free_block_queue.append(block)
+        return True
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
@@ -929,6 +1053,8 @@ class BlockPool:
 
         if self.metrics_collector:
             self.metrics_collector.reset()
+        if self.dead_tracker is not None:
+            self.dead_tracker.reset()
 
         logger.info("Successfully reset prefix cache")
 

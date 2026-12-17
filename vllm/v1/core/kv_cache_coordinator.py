@@ -3,8 +3,10 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.dead_entry_tracker import DeadEntryTracker
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -25,6 +27,8 @@ from vllm.v1.kv_cache_interface import (
     prefix_lookup_groups,
 )
 from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 def _validate_prefix_cache_retention_interval(
@@ -94,6 +98,9 @@ class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
     enable_partial_hash_hits = False
+    # Frees prefix-cache entries that can no longer hit
+    # (--free-dead-prefix-entries); only HybridKVCacheCoordinator sets it.
+    dead_tracker: DeadEntryTracker | None = None
 
     def __init__(
         self,
@@ -392,6 +399,23 @@ class KVCacheCoordinator(ABC):
             manager.reset_prefix_cache()
         return True
 
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None:
+        """Evict cached blocks whose hashed prefix extends past
+        `num_computed_tokens` (e.g. a request scheduled and then preempted in
+        the same step before execution)."""
+        for manager in self.single_type_managers:
+            pool = manager.block_pool
+            pool.evict_blocks(
+                {
+                    block.block_id
+                    for block in manager.req_to_blocks.get(request_id, ())
+                    if pool.is_block_unmaterialized(block)
+                    and (block.block_hash_num_tokens or 0) > num_computed_tokens
+                }
+            )
+
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
 
@@ -629,6 +653,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         allow_partial_hash_hits: bool = True,
+        free_dead_prefix_entries: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -691,6 +716,120 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.verify_and_split_kv_cache_groups()
+        if free_dead_prefix_entries:
+            self.dead_tracker = self._make_dead_tracker()
+
+    def _make_dead_tracker(self) -> DeadEntryTracker | None:
+        """A tracker if every prefix-cacheable group's manager declares what a
+        hit reads (`SingleTypeKVCacheManager.prefix_hit_reads`): full-prefix
+        groups plus state groups, window groups or both, all in one block pool
+        and hashed at their block size; None (with a warning) otherwise. A
+        position inside a block is not modelled, so fine-grained (partial)
+        prefix-cache hits are not supported."""
+        groups = self.kv_cache_config.kv_cache_groups
+        managers = self.single_type_managers
+        attn: list[int] = []
+        state: list[int] = []
+        swa_window_blocks: dict[int, int] = {}
+        undeclared: list[int] = []
+        uncached: list[int] = []
+        for i, (group, manager) in enumerate(zip(groups, managers)):
+            reads = group.manager_cls.prefix_hit_reads(group.manager_config)
+            if not group.prefix_cacheable:
+                if reads is not None:
+                    uncached.append(i)
+            elif reads is None:
+                undeclared.append(i)
+            elif reads.kind == "prefix":
+                attn.append(i)
+            elif reads.kind == "state":
+                state.append(i)
+            else:
+                swa_window_blocks[i] = cdiv(reads.window_tokens, manager.block_size)
+        reasons = self._dead_tracker_unsupported_reasons(
+            attn, state, swa_window_blocks, undeclared, uncached
+        )
+        if reasons:
+            logger.warning(
+                "free_dead_prefix_entries is disabled for this model: %s. "
+                "(Attention groups %s, sliding-window groups %s, state groups "
+                "%s, undeclared cacheable groups %s, block sizes %s, hash "
+                "block size %d.)",
+                "; ".join(reasons),
+                attn,
+                swa_window_blocks,
+                state,
+                undeclared,
+                [m.block_size for m in managers],
+                self.hash_block_size,
+            )
+            return None
+        block_pool = managers[attn[0]].block_pool
+        tracker = DeadEntryTracker(block_pool, attn, state, swa_window_blocks)
+        block_pool.dead_tracker = tracker
+        logger.info(
+            "Evicting dead prefix-cache entries first (attention groups %s, state "
+            "groups %s, sliding-window groups %s)",
+            attn,
+            state,
+            swa_window_blocks,
+        )
+        return tracker
+
+    def _dead_tracker_unsupported_reasons(
+        self,
+        attn: list[int],
+        state: list[int],
+        swa_window_blocks: dict[int, int],
+        undeclared: list[int],
+        uncached: list[int],
+    ) -> list[str]:
+        """Why the dead-entry tracker cannot model this layout (empty if it can)."""
+        groups = self.kv_cache_config.kv_cache_groups
+        managers = self.single_type_managers
+        reasons: list[str] = []
+        if not state and not swa_window_blocks:
+            reasons.append(
+                "no Mamba or sliding-window groups (every cached attention "
+                "prefix can serve a hit, so nothing becomes dead)"
+            )
+        elif not state and self.retention_interval is None:
+            # Every block is then a usable position: tracking costs O(chain)
+            # per block, and little becomes dead.
+            reasons.append(
+                "sliding window without Mamba under dense prefix-cache retention"
+            )
+        if not attn:
+            reasons.append("no full-attention group")
+        if undeclared:
+            names = sorted({groups[i].manager_cls.__name__ for i in undeclared})
+            reasons.append(
+                f"prefix-cacheable groups {undeclared} ({', '.join(names)}) do not "
+                "declare what a hit reads"
+            )
+        if uncached:
+            reasons.append(
+                f"groups {uncached} are left out of prefix caching (rebuilt by replay)"
+            )
+        if empty := [i for i, n in swa_window_blocks.items() if n < 1]:
+            reasons.append(f"sliding-window groups {empty} have an empty hit window")
+        if longer := [i for i, m in enumerate(managers) if m.retains_longer_hit]:
+            reasons.append(f"groups {longer} keep prefixes longer than a local hit")
+        if replay := [i for i, g in enumerate(groups) if g.prefix_replay_tokens]:
+            reasons.append(f"groups {replay} replay tokens before a hit")
+        tracked = [*attn, *state, *swa_window_blocks]
+        if attn and any(
+            managers[i].block_pool is not managers[attn[0]].block_pool for i in tracked
+        ):
+            reasons.append("the groups use more than one block pool")
+        if self.enable_partial_hash_hits:
+            reasons.append("fine-grained (partial) prefix-cache hits")
+        elif any(managers[i].block_size != self.hash_block_size for i in tracked):
+            reasons.append(
+                "a block size differs from the hash block size and partial hash "
+                "hits are off"
+            )
+        return reasons
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:
@@ -914,7 +1053,15 @@ def get_kv_cache_coordinator(
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
+    free_dead_prefix_entries: bool = False,
 ) -> KVCacheCoordinator:
+    if free_dead_prefix_entries and (
+        not enable_caching or len(kv_cache_config.kv_cache_groups) == 1
+    ):
+        logger.warning(
+            "free_dead_prefix_entries only applies to hybrid models with "
+            "prefix caching enabled; ignored."
+        )
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,
@@ -952,4 +1099,5 @@ def get_kv_cache_coordinator(
         metrics_collector=metrics_collector,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         allow_partial_hash_hits=allow_partial_hash_hits,
+        free_dead_prefix_entries=free_dead_prefix_entries,
     )
