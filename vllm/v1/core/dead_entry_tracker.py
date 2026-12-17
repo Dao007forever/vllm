@@ -50,16 +50,14 @@ work (and update counts); `drain` acts on it at a safe point.
 """
 
 import time
-from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
     KVCacheBlock,
-    get_group_id,
     make_block_hash_with_group_id,
 )
 
@@ -77,6 +75,11 @@ FREED_ATTN, FREED_STATE, FREED_SWA = 0, 1, 2
 
 def _as_tuple(groups: int | Iterable[int]) -> tuple[int, ...]:
     return (groups,) if isinstance(groups, int) else tuple(groups)
+
+
+def _suffix(group_id: int) -> bytes:
+    """The bytes a group's keys end with (`key == block_hash + suffix`)."""
+    return make_block_hash_with_group_id(BlockHash(b""), group_id)
 
 
 class Node:
@@ -127,24 +130,37 @@ class DeadEntryTracker:
         assert self.attn and (self.states or self.swa_window_blocks)
         assert all(n >= 1 for n in self.swa_window_blocks.values())
         self._tracked = frozenset((*self.attn, *self.states, *self.swa_window_blocks))
-        # Cached copies per entry.
-        self.cached: defaultdict[BlockHashWithGroupId, int] = defaultdict(int)
-        # Live nodes that need each entry.
-        self.refs: defaultdict[BlockHashWithGroupId, int] = defaultdict(int)
+        # Keys are built and classified by their group suffix: cheaper than
+        # packing or unpacking the group id.
+        self._attn_sfx = tuple(_suffix(g) for g in self.attn)
+        self._state_sfx = tuple(_suffix(g) for g in self.states)
+        self._swa_sfx = tuple(
+            (_suffix(g), window) for g, window in self.swa_window_blocks.items()
+        )
+        self._tracked_sfx = frozenset(_suffix(g) for g in self._tracked)
+        self._kind = {
+            **{sfx: FREED_ATTN for sfx in self._attn_sfx},
+            **{sfx: FREED_STATE for sfx in self._state_sfx},
+            **{sfx: FREED_SWA for sfx, _ in self._swa_sfx},
+        }
+        # Read-only views of the pool: its cache index, secondary keys and
+        # blocks by id.
+        self._cached, self._dup_ids = block_pool.cached_block_hash_to_block.tables()
+        self._extra_keys = block_pool.cached_block_hashes_by_block
+        self._blocks = block_pool.blocks
         self.nodes: dict[BlockHash, Node] = {}
-        # Nodes whose delta (A) or state (S, W) holds an entry.
-        self._delta_nodes: defaultdict[BlockHashWithGroupId, set[Node]] = defaultdict(
-            set
-        )
-        self._state_nodes: defaultdict[BlockHashWithGroupId, set[Node]] = defaultdict(
-            set
-        )
+        # The live nodes that need each entry: in their delta (A entries) or
+        # their state (S and W entries, usable nodes only). A lone node is
+        # stored bare, not in a set: most entries have one, and a set per
+        # entry would make the cyclic GC collect far more often.
+        self.users: dict[BlockHashWithGroupId, Node | set[Node]] = {}
         # Work recorded by the hooks.
         self._inserted: list[tuple[int, Sequence[BlockHash], int]] = []
         self._lost: list[BlockHashWithGroupId] = []
         self._released: list[KVCacheBlock] = []
         self._duplicates: list[KVCacheBlock] = []
-        # Entries whose count reached 0 or left 0 during this drain.
+        # Entries that lost their last user or got a first one during this
+        # drain.
         self._to_zero: set[BlockHashWithGroupId] = set()
         self._from_zero: set[BlockHashWithGroupId] = set()
         # Dead blocks moved ahead of the LRU-cached ones, entries kept.
@@ -158,43 +174,37 @@ class DeadEntryTracker:
         self._last_log = time.monotonic()
 
     # ---- hooks (record only) -------------------------------------------
+    def watches_inserts(self, group_id: int) -> bool:
+        """Whether `on_insert` wants the group's insertions (S and W)."""
+        return group_id in self.states or group_id in self.swa_window_blocks
+
     def on_insert(self, group_id: int, block_hashes: Sequence[BlockHash], unit: int):
         """`block_hashes[unit]` (a request's hashes, one per block) was
         cached in `group_id`."""
-        if group_id not in self._tracked:
-            return
-        self.cached[make_block_hash_with_group_id(block_hashes[unit], group_id)] += 1
-        if group_id not in self.attn:
+        if group_id in self.states or group_id in self.swa_window_blocks:
             self._inserted.append((group_id, block_hashes, unit))
 
-    def on_remove(self, group_id: int, block_hash: BlockHash, rekey: bool = False):
-        """A cache entry went away."""
-        if group_id not in self._tracked:
-            return
-        key = make_block_hash_with_group_id(block_hash, group_id)
-        count = self.cached.get(key, 0) - 1
-        if count > 0:
-            self.cached[key] = count
-            return
-        self.cached.pop(key, None)
-        if key in self._delta_nodes or key in self._state_nodes:
+    def on_remove(self, key: BlockHashWithGroupId) -> None:
+        """A cached copy of `key` went away (the pool has unmapped it)."""
+        if key in self.users and key not in self._cached:
             self._lost.append(key)
 
-    def on_release(
-        self,
-        group_id: int,
-        block_hash: BlockHash,
-        block: KVCacheBlock | None = None,
-    ):
-        """A block's last reference went away (e.g. a request finished, or a
-        W block slid out of a running request's window)."""
-        if group_id not in self._tracked or block is None:
-            return
-        self._queued.discard(block.block_id)
-        self._released.append(block)
-        key = make_block_hash_with_group_id(block_hash, group_id)
-        if group_id not in self.states and self.cached.get(key, 0) > 1:
-            self._duplicates.append(block)
+    def on_release(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """The last references to these cached blocks went away (e.g. a
+        request finished, or W blocks slid out of a running request's
+        window)."""
+        for block in blocks:
+            primary = block.block_hash
+            assert primary is not None
+            extra = self._extra_keys.get(block.block_id)
+            for key in (primary,) if extra is None else (primary, *extra):
+                sfx = key[-4:]
+                if sfx not in self._tracked_sfx:
+                    continue
+                self._queued.discard(block.block_id)
+                self._released.append(block)
+                if key in self._dup_ids and self._kind[sfx] != FREED_STATE:
+                    self._duplicates.append(block)
 
     def on_lru_evict(self, block: KVCacheBlock) -> None:
         """LRU is reusing the cached `block` (`BlockPool.get_new_blocks`)."""
@@ -206,115 +216,110 @@ class DeadEntryTracker:
         )
 
     # ---- node bookkeeping ------------------------------------------------
-    def _ref(self, key: BlockHashWithGroupId) -> None:
-        count = self.refs[key] + 1
-        self.refs[key] = count
-        if count == 1:
+    def _add_user(self, key: BlockHashWithGroupId, node: Node) -> None:
+        users = self.users.get(key)
+        if users is None:
+            self.users[key] = node
             self._from_zero.add(key)
+        elif isinstance(users, set):
+            users.add(node)
+        else:
+            self.users[key] = {users, node}
 
-    def _unref(self, key: BlockHashWithGroupId) -> None:
-        count = self.refs[key] - 1
-        if count > 0:
-            self.refs[key] = count
-            return
-        del self.refs[key]
+    def _remove_user(self, key: BlockHashWithGroupId, node: Node) -> None:
+        users = self.users[key]
+        if isinstance(users, set):
+            users.discard(node)
+            if users:
+                return
+        del self.users[key]
         self._to_zero.add(key)
 
-    def _is_usable(self, block_hashes: Sequence[BlockHash], unit: int) -> bool:
-        block_hash = block_hashes[unit]
-        for g in self.states:
-            if not self.cached.get(make_block_hash_with_group_id(block_hash, g)):
-                return False
-        for g, window in self.swa_window_blocks.items():
-            for k in range(window):
-                if unit - k < 0:
-                    break  # reached the start of the sequence
-                key = make_block_hash_with_group_id(block_hashes[unit - k], g)
-                if not self.cached.get(key):
-                    return False
-        return True
-
-    def _state_keys(
+    def _usable_state(
         self, block_hashes: Sequence[BlockHash], unit: int
-    ) -> list[BlockHashWithGroupId]:
-        keys = [
-            make_block_hash_with_group_id(block_hashes[unit], g) for g in self.states
-        ]
-        for g, window in self.swa_window_blocks.items():
-            for k in range(window):
-                if unit - k < 0:
-                    break
-                keys.append(make_block_hash_with_group_id(block_hashes[unit - k], g))
-        return keys
+    ) -> list[BlockHashWithGroupId] | None:
+        """The S and W keys a resume at `unit` reads, or None if one is not
+        cached."""
+        cached = self._cached
+        block_hash = block_hashes[unit]
+        state: list[bytes] = []
+        for sfx in self._state_sfx:
+            key = block_hash + sfx
+            if key not in cached:
+                return None
+            state.append(key)
+        for sfx, window in self._swa_sfx:
+            # The window ends at `unit`, or starts at the sequence start.
+            for k in range(unit, max(unit - window, -1), -1):
+                key = block_hashes[k] + sfx
+                if key not in cached:
+                    return None
+                state.append(key)
+        return cast(list[BlockHashWithGroupId], state)
 
     def _check(self, block_hashes: Sequence[BlockHash], unit: int) -> None:
         """Make the position at `unit` of the request a usable node if its
         states and windows are cached."""
-        if not 0 <= unit < len(block_hashes):
-            return
-        node = self.nodes.get(block_hashes[unit])
+        nodes = self.nodes
+        node = nodes.get(block_hashes[unit])
         if node is not None and node.usable:
             return
-        if not self._is_usable(block_hashes, unit):
+        state = self._usable_state(block_hashes, unit)
+        if state is None:
             return
-        state = self._state_keys(block_hashes, unit)
         if node is not None:
             # A formerly usable position kept for its children.
             node.state = state
             self._set_usable(node)
             return
         parent = None
-        start = 0
-        for k in range(unit - 1, -1, -1):
-            parent = self.nodes.get(block_hashes[k])
+        k = unit - 1
+        while k >= 0:
+            parent = nodes.get(block_hashes[k])
             if parent is not None:
-                start = k + 1
                 break
-        delta = [
-            make_block_hash_with_group_id(block_hashes[k], g)
-            for k in range(start, unit + 1)
-            for g in self.attn
-        ]
+            k -= 1
+        delta = cast(
+            list[BlockHashWithGroupId],
+            [h + sfx for h in block_hashes[k + 1 : unit + 1] for sfx in self._attn_sfx],
+        )
         node = Node(block_hashes[unit], parent, delta, state)
-        self.nodes[node.key] = node
+        nodes[node.key] = node
         if parent is not None:
             parent.children.add(node)
-        for key in delta:
-            self._ref(key)
-            self._delta_nodes[key].add(node)
-        node.usable = False
+        if self.users.keys().isdisjoint(delta):
+            # Usually the whole delta is new: add it in bulk.
+            self.users.update(dict.fromkeys(delta, node))
+            self._from_zero.update(delta)
+        else:
+            for key in delta:
+                self._add_user(key, node)
         self._set_usable(node)
 
     def _set_usable(self, node: Node) -> None:
         node.usable = True
         for key in node.state:
-            self._ref(key)
-            self._state_nodes[key].add(node)
+            self._add_user(key, node)
 
     def _set_unusable(self, node: Node) -> None:
         if not node.usable:
             return
         node.usable = False
         for key in node.state:
-            self._unref(key)
-            nodes = self._state_nodes.get(key)
-            if nodes is not None:
-                nodes.discard(node)
-                if not nodes:
-                    del self._state_nodes[key]
+            self._remove_user(key, node)
         self._maybe_die(node)
 
     def _detach(self, node: Node) -> None:
         """Drop a node that is neither usable nor has children."""
         assert not node.usable and not node.children
         del self.nodes[node.key]
+        users, to_zero = self.users, self._to_zero
         for key in node.delta:
-            self._unref(key)
-            nodes = self._delta_nodes.get(key)
-            if nodes is not None:
-                nodes.discard(node)
-                if not nodes:
-                    del self._delta_nodes[key]
+            if users[key] is node:  # the usual sole user: `_remove_user`, inlined
+                del users[key]
+                to_zero.add(key)
+            else:
+                self._remove_user(key, node)
         if node.parent is not None:
             node.parent.children.discard(node)
 
@@ -326,7 +331,7 @@ class DeadEntryTracker:
 
     def _kill(self, node: Node) -> None:
         """`node`'s prefix lost an A entry: it and every node below it go."""
-        if node.key not in self.nodes or self.nodes[node.key] is not node:
+        if self.nodes.get(node.key) is not node:
             return
         stack = [node]
         order: list[Node] = []
@@ -336,56 +341,60 @@ class DeadEntryTracker:
             stack.extend(cur.children)
         parent = node.parent
         for cur in reversed(order):  # children first
-            self._set_unusable_no_cascade(cur)
+            if cur.usable:
+                cur.usable = False
+                for key in cur.state:
+                    self._remove_user(key, cur)
             self._detach(cur)
         self._maybe_die(parent)
 
-    def _set_unusable_no_cascade(self, node: Node) -> None:
-        if not node.usable:
-            return
-        node.usable = False
-        for key in node.state:
-            self._unref(key)
-            nodes = self._state_nodes.get(key)
-            if nodes is not None:
-                nodes.discard(node)
-                if not nodes:
-                    del self._state_nodes[key]
-
     # ---- freeing (lazy) --------------------------------------------------
-    def _count_freed(self, group_id: int) -> None:
-        if group_id in self.states:
-            self.num_freed[FREED_STATE] += 1
-        elif group_id in self.swa_window_blocks:
-            self.num_freed[FREED_SWA] += 1
-        else:
-            self.num_freed[FREED_ATTN] += 1
-
-    def _queue_if_dead(self, block: KVCacheBlock) -> None:
-        if block.ref_cnt or block.block_hash is None:
+    def _queue_dead(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Move the idle blocks among `blocks` whose entries are all dead
+        ahead of the LRU-cached ones, in order."""
+        users, queued, extra_keys = self.users, self._queued, self._extra_keys
+        dead = []
+        for block in blocks:
+            key = block.block_hash
+            if block.ref_cnt or key is None or key in users:
+                continue
+            block_id = block.block_id
+            if block_id in queued:
+                continue
+            extra = extra_keys.get(block_id)
+            if extra and any(k in users for k in extra):
+                continue
+            queued.add(block_id)  # a block listed twice moves once
+            dead.append(block)
+        if not dead:
             return
-        if block.block_id in self._queued:
-            return
-        keys = self.block_pool.cached_block_keys(block)
-        if not keys or any(self.refs.get(key) for key in keys):
-            return
-        if self.block_pool.queue_cached_block_first(block):
-            self._queued.add(block.block_id)
-            self._count_freed(get_group_id(keys[0]))
+        moved = self.block_pool.queue_cached_blocks_first(dead)
+        if len(moved) < len(dead):
+            moved_ids = {block.block_id for block in moved}
+            for block in dead:
+                if block.block_id not in moved_ids:
+                    queued.discard(block.block_id)
+        for block in moved:
+            assert block.block_hash is not None
+            self.num_freed[self._kind.get(block.block_hash[-4:], FREED_ATTN)] += 1
 
     def _requeue(self, key: BlockHashWithGroupId) -> None:
-        for block in self.block_pool.cached_blocks_for(key):
-            if block.block_id in self._queued and not block.ref_cnt:
-                self._queued.discard(block.block_id)
-                if self.block_pool.requeue_cached_block_last(block):
-                    self.num_requeued += 1
+        queued = self._queued
+        dup_ids = self._dup_ids.get(key)
+        for block_id in (self._cached[key],) if dup_ids is None else list(dup_ids):
+            if block_id in queued:
+                block = self._blocks[block_id]
+                if not block.ref_cnt:
+                    queued.discard(block_id)
+                    if self.block_pool.requeue_cached_block_last(block):
+                        self.num_requeued += 1
 
     def _redundant(self, block: KVCacheBlock) -> bool:
         """Every entry of `block` has another cached copy."""
-        pool = self.block_pool
-        keys = pool.cached_block_keys(block)
-        return bool(keys) and all(
-            any(b is not block for b in pool.cached_blocks_for(key)) for key in keys
+        block_id = block.block_id
+        return block.block_hash is not None and all(
+            key in self._dup_ids or self._cached.get(key, block_id) != block_id
+            for key in self.block_pool.cached_block_keys(block)
         )
 
     def _drop_duplicates(self, block: KVCacheBlock) -> None:
@@ -398,15 +407,17 @@ class DeadEntryTracker:
         pool = self.block_pool
         if block.ref_cnt or block.block_hash is None or not self._redundant(block):
             return
-        copies = {
-            b.block_id: b
-            for key in pool.cached_block_keys(block)
-            for b in pool.cached_blocks_for(key)
-            if b is not block
-        }.values()
+        block_id = block.block_id
+        others: dict[int, KVCacheBlock] = {}
+        for key in pool.cached_block_keys(block):
+            dup_ids = self._dup_ids.get(key)
+            for other_id in (self._cached[key],) if dup_ids is None else dup_ids:
+                if other_id != block_id:
+                    others.setdefault(other_id, self._blocks[other_id])
+        copies = others.values()
         written = [b for b in (*copies, block) if not pool.is_block_unmaterialized(b)]
         keeper = next((b for b in written if b.ref_cnt), None)
-        if keeper is None and block in written:
+        if keeper is None and any(b is block for b in written):
             keeper = block
         if keeper is None and written:
             keeper = written[0]
@@ -422,43 +433,78 @@ class DeadEntryTracker:
     def drain(self) -> None:
         """Act on the recorded events: update nodes, then move the blocks of
         entries no live node needs ahead of the LRU-cached ones."""
-        if self._draining:
+        if self._draining or not (
+            self._lost or self._inserted or self._duplicates or self._released
+        ):
             return
         self._draining = True
         try:
             # Losses first: a node is not built on an entry that is gone.
-            lost, self._lost = self._lost, []
-            for key in lost:
-                if self.cached.get(key):
-                    continue  # cached again since
-                if get_group_id(key) in self.attn:
-                    for node in list(self._delta_nodes.get(key, ())):
-                        self._kill(node)
-                else:
-                    for node in list(self._state_nodes.get(key, ())):
-                        self._set_unusable(node)
-            inserted, self._inserted = self._inserted, []
-            for group_id, block_hashes, unit in inserted:
-                if group_id in self.states:
-                    self._check(block_hashes, unit)
-                else:
-                    for k in range(self.swa_window_blocks[group_id]):
-                        self._check(block_hashes, unit + k)
-            duplicates, self._duplicates = self._duplicates, []
-            for block in duplicates:
-                self._drop_duplicates(block)
-            released, self._released = self._released, []
-            for block in released:
-                self._queue_if_dead(block)
-            to_zero, self._to_zero = self._to_zero, set()
-            from_zero, self._from_zero = self._from_zero, set()
-            for key in from_zero:
-                if self.refs.get(key):
-                    self._requeue(key)
-            for key in to_zero:
-                if not self.refs.get(key):
-                    for block in self.block_pool.cached_blocks_for(key):
-                        self._queue_if_dead(block)
+            if self._lost:
+                lost, self._lost = self._lost, []
+                for key in lost:
+                    if key in self._cached:
+                        continue  # cached again since
+                    users = self.users.get(key)
+                    if users is None:
+                        continue
+                    affected = list(users) if isinstance(users, set) else [users]
+                    if key[-4:] in self._attn_sfx:
+                        for node in affected:
+                            self._kill(node)
+                    else:
+                        for node in affected:
+                            self._set_unusable(node)
+            if self._inserted:
+                inserted, self._inserted = self._inserted, []
+                # A position's verdict depends only on its hash (the chain up
+                # to it) and the cache, which does not change in this loop: a
+                # second check of a hash is a no-op.
+                checked: set[BlockHash] = set()
+                for group_id, block_hashes, unit in inserted:
+                    end = unit + self.swa_window_blocks.get(group_id, 1)
+                    for k in range(unit, min(end, len(block_hashes))):
+                        block_hash = block_hashes[k]
+                        if block_hash not in checked:
+                            checked.add(block_hash)
+                            self._check(block_hashes, k)
+            if self._duplicates:
+                duplicates, self._duplicates = self._duplicates, []
+                for block in duplicates:
+                    self._drop_duplicates(block)
+            if self._released:
+                released, self._released = self._released, []
+                self._queue_dead(released)
+            users, cached, dup_ids = self.users, self._cached, self._dup_ids
+            to_zero, from_zero = self._to_zero, self._from_zero
+            # Only an entry with a queued (dead) block needs work.
+            if from_zero:
+                self._from_zero = set()
+                queued = self._queued
+                if not (
+                    queued.isdisjoint(map(cached.get, from_zero))
+                    and dup_ids.keys().isdisjoint(from_zero)
+                ):
+                    for key in from_zero:
+                        if key in users and (
+                            cached.get(key) in queued or key in dup_ids
+                        ):
+                            self._requeue(key)
+            if to_zero:
+                self._to_zero = set()
+                blocks = self._blocks
+                candidates = []
+                for key in to_zero:
+                    if key in users:
+                        continue
+                    ids = dup_ids.get(key)
+                    if ids is None:
+                        block_id = cached.get(key)
+                        if block_id is not None:
+                            candidates.append(blocks[block_id])
+                    else:
+                        candidates.extend(blocks[block_id] for block_id in ids)
+                self._queue_dead(candidates)
         finally:
             self._draining = False
         self._maybe_log()
@@ -488,18 +534,20 @@ class DeadEntryTracker:
         return block.block_id in self._queued
 
     def live(self, key: BlockHashWithGroupId) -> bool:
-        return bool(self.refs.get(key))
+        return key in self.users
 
     def check(self) -> None:
-        """Assert the counts match the nodes (tests)."""
-        refs: defaultdict[BlockHashWithGroupId, int] = defaultdict(int)
+        """Assert the users match the nodes (tests)."""
+        users: dict[BlockHashWithGroupId, set[Node]] = {}
         for node in self.nodes.values():
             assert node.usable or node.children, node.key
-            for key in node.delta:
-                refs[key] += 1
-            if node.usable:
-                for key in node.state:
-                    refs[key] += 1
+            for key in (*node.delta, *(node.state if node.usable else ())):
+                assert node not in users.setdefault(key, set()), key
+                users[key].add(node)
             for child in node.children:
                 assert child.parent is node
-        assert refs == self.refs, (refs, dict(self.refs))
+        actual = {
+            key: set(users) if isinstance(users, set) else {users}
+            for key, users in self.users.items()
+        }
+        assert users == actual, (users, actual)

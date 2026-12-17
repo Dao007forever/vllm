@@ -1128,7 +1128,7 @@ def test_reset_prefix_cache_resets_the_tracker():
     assert tracker.nodes
     assert pool.reset_prefix_cache()
     assert pool.dead_tracker is not None
-    assert not pool.dead_tracker.nodes and not pool.dead_tracker.refs
+    assert not pool.dead_tracker.nodes and not pool.dead_tracker.users
 
 
 def test_swa_only_attention_past_the_last_window_is_queued():
