@@ -784,33 +784,14 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 params.sliding_window - 1, managers[i].block_size
             )
         block_pool = managers[attn[0]].block_pool
-        attn_block_units = None
-        if fine_grained:
-            attn_block_units = {
-                i: managers[i].block_size // self.hash_block_size for i in attn
-            }
-        # The junction is the longest hit of the first lookup, which is full
-        # attention (sorted first; later lookups are bounded by it).
-        first = self.attention_groups[0]
-        assert first.manager_cls is FullAttentionManager
-        ghost_lookup = list(first.group_ids)
-        tracker = DeadEntryTracker(
-            block_pool,
-            attn,
-            state,
-            swa_window_blocks,
-            attn_block_units=attn_block_units,
-            ghost_lookup_group_ids=ghost_lookup,
-        )
+        tracker = DeadEntryTracker(block_pool, attn, state, swa_window_blocks)
         block_pool.dead_tracker = tracker
         logger.info(
-            "Freeing dead prefix-cache entries (attention groups %s, state groups "
-            "%s, sliding-window groups %s, attention block sizes in hash blocks "
-            "%s)",
+            "Evicting dead prefix-cache entries first (attention groups %s, state "
+            "groups %s, sliding-window groups %s)",
             attn,
             state,
             swa_window_blocks,
-            attn_block_units,
         )
         return tracker
 
@@ -863,27 +844,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             for i in attn + swa + state
         ):
             reasons.append("the groups use more than one block pool")
-        if any(
+        if fine_grained:
+            # Positions inside a block (partial entries) are not modelled by
+            # the per-position tracker yet.
+            reasons.append("fine-grained (partial) prefix-cache hits")
+        elif any(
             managers[i].block_size != self.hash_block_size for i in hashed_at_block_size
         ):
             reasons.append(
-                "a block size differs from the hash block size"
-                + ("" if fine_grained else " and partial hash hits are off")
-            )
-        if fine_grained and any(m.dcp_world_size > 1 for m in managers):
-            reasons.append("partial hash hits with decode context parallelism")
-        if (
-            fine_grained
-            and sum(
-                g.manager_cls is FullAttentionManager for g in self.attention_groups
-            )
-            > 1
-        ):
-            # A later full-attention lookup is capped inside a block by the
-            # first one's match, so it needs its partial entry there even when
-            # its full block is cached.
-            reasons.append(
-                "partial hash hits with full attention split over several lookups"
+                "a block size differs from the hash block size and partial hash "
+                "hits are off"
             )
         return reasons
 
@@ -1049,15 +1019,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                         if cached and not block_pool.is_block_unmaterialized(cached[0]):
                             blks[-1] = cached[0]
 
-        if self.dead_tracker is not None:
-            # Attention entries freed as dead still mark a shared prefix: the
-            # first (full-attention) lookup sets ``longest_hit_length``.
-            longest_hit_length = max(
-                longest_hit_length,
-                self.dead_tracker.ghost_attention_hit(
-                    block_hashes, max_cache_hit_length
-                ),
-            )
         # Uncached shared prefix detection: if any attn. group cached a longer
         # prefix than the reconciled hit, it is an uncached common prefix across
         # requests that a sparse-retention group hasn't cached yet.

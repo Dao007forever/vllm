@@ -954,6 +954,36 @@ class BlockPool:
             self.free_block_queue.prepend_n([block])
         return True
 
+    def queue_cached_block_first(self, block: KVCacheBlock) -> bool:
+        """Move a cached block that no request holds ahead of every LRU-cached
+        block, behind the uncached ones (the `deprioritize_blocks` zone),
+        keeping its cache entry: it is evicted before any other cached block
+        and stays findable until then. Used by the DeadEntryTracker for
+        entries that can no longer serve a hit.
+
+        Returns False (and does nothing) if the block is in use, uncached, or
+        still being read (`unpin_blocks`).
+        """
+        if block.ref_cnt != 0 or block.block_hash is None or block.is_null:
+            return False
+        if block.block_id in self._reuse_watchers:
+            return False
+        self.free_block_queue.remove(block)
+        self.free_block_queue.insert_before_cached([block])
+        return True
+
+    def requeue_cached_block_last(self, block: KVCacheBlock) -> bool:
+        """Move a cached block that no request holds to the back of the free
+        queue (LRU evicts it last). Undoes `queue_cached_block_first` for an
+        entry that can serve a hit again."""
+        if block.ref_cnt != 0 or block.block_hash is None or block.is_null:
+            return False
+        if block.block_id in self._reuse_watchers:
+            return False
+        self.free_block_queue.remove(block)
+        self.free_block_queue.append(block)
+        return True
+
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 
