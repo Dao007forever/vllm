@@ -4,7 +4,6 @@
 
 import random
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -634,37 +633,6 @@ def test_lazy_freeing_keeps_hits_a_connector_could_complete():
     )
 
 
-def test_not_attached_when_a_connector_completes_hybrid_hits():
-    manager = make_manager(64, free_dead=True, kv_connector_completes_hybrid_hits=True)
-    assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None
-    off = make_manager(20_000, free_dead=False)
-    on = make_manager(20_000, free_dead=True, kv_connector_completes_hybrid_hits=True)
-    assert _chunked_trace(on, 1, connector_lookup=True) == _chunked_trace(
-        off, 1, connector_lookup=True
-    )
-
-
-@pytest.mark.parametrize(
-    "divergent,role,completes",
-    [
-        (True, "kv_consumer", True),
-        (True, "kv_both", True),
-        # A producer gets no external tokens: it falls back to the
-        # reconciled hybrid hit.
-        (True, "kv_producer", False),
-        (False, "kv_consumer", False),
-    ],
-)
-def test_connector_completes_hybrid_hits(divergent, role, completes):
-    from vllm.config import KVTransferConfig
-    from vllm.v1.core.sched.scheduler import connector_completes_hybrid_hits
-
-    connector = SimpleNamespace(supports_divergent_local_hybrid_hits=divergent)
-    config = KVTransferConfig(kv_connector="NixlConnector", kv_role=role)
-    assert connector_completes_hybrid_hits(connector, config) == completes
-    assert not connector_completes_hybrid_hits(None, None)
-
-
 def _hold_chain_and_lose_block(pool, tracker, request, lost: int):
     """A running request holds six attention blocks and a state at 4; a KV
     connector reports attention block `lost` invalid."""
@@ -895,11 +863,6 @@ def test_swa_only_layout_attaches_the_tracker():
     assert tracker is not None and manager.block_pool.dead_tracker is tracker
     assert tracker.attn == (0,) and tracker.states == ()
     assert tracker.swa_window_blocks == {1: 2}
-    # The connector check is about loading a missing Mamba state.
-    manager = _swa_only_manager(
-        64, free_dead=True, retention=0, kv_connector_completes_hybrid_hits=True
-    )
-    assert manager.dead_tracker is not None
     # Dense retention keeps every window: not tracked.
     manager = _swa_only_manager(64, free_dead=True, retention=None)
     assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None

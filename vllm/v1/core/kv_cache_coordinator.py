@@ -654,7 +654,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         num_hash_lookahead_tokens: int = 0,
         allow_partial_hash_hits: bool = True,
         free_dead_prefix_entries: bool = False,
-        kv_connector_completes_hybrid_hits: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -718,13 +717,9 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.verify_and_split_kv_cache_groups()
         if free_dead_prefix_entries:
-            self.dead_tracker = self._make_dead_tracker(
-                kv_connector_completes_hybrid_hits
-            )
+            self.dead_tracker = self._make_dead_tracker()
 
-    def _make_dead_tracker(
-        self, kv_connector_completes_hybrid_hits: bool
-    ) -> DeadEntryTracker | None:
+    def _make_dead_tracker(self) -> DeadEntryTracker | None:
         """A tracker if every prefix-cacheable group's manager declares what a
         hit reads (`SingleTypeKVCacheManager.prefix_hit_reads`): full-prefix
         groups plus state groups, window groups or both, all in one block pool
@@ -751,14 +746,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 state.append(i)
             else:
                 swa_window_blocks[i] = cdiv(reads.window_tokens, manager.block_size)
-        if kv_connector_completes_hybrid_hits and state:
-            # The connector loads the Mamba state of a full-attention-only
-            # local hit, so attention past the last local state can hit.
-            logger.warning(
-                "free_dead_prefix_entries is disabled: the KV connector can "
-                "complete full-attention-only local hits on this node."
-            )
-            return None
         reasons = self._dead_tracker_unsupported_reasons(
             attn, state, swa_window_blocks, undeclared, uncached
         )
@@ -1067,7 +1054,6 @@ def get_kv_cache_coordinator(
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
     free_dead_prefix_entries: bool = False,
-    kv_connector_completes_hybrid_hits: bool = False,
 ) -> KVCacheCoordinator:
     if free_dead_prefix_entries and (
         not enable_caching or len(kv_cache_config.kv_cache_groups) == 1
@@ -1114,5 +1100,4 @@ def get_kv_cache_coordinator(
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         allow_partial_hash_hits=allow_partial_hash_hits,
         free_dead_prefix_entries=free_dead_prefix_entries,
-        kv_connector_completes_hybrid_hits=kv_connector_completes_hybrid_hits,
     )

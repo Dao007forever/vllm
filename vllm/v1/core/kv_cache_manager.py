@@ -200,7 +200,6 @@ class KVCacheManager:
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
         free_dead_prefix_entries: bool = False,
-        kv_connector_completes_hybrid_hits: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -230,7 +229,6 @@ class KVCacheManager:
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
             free_dead_prefix_entries=free_dead_prefix_entries,
-            kv_connector_completes_hybrid_hits=kv_connector_completes_hybrid_hits,
         )
         self.dead_tracker = self.coordinator.dead_tracker
         # One predicate, read by both sides of the feature, so the scheduler

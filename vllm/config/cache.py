@@ -357,9 +357,11 @@ class CacheConfig:
     and hashed at their block size; fine-grained (partial) prefix-cache hits
     are not supported. Without Mamba, a position's sliding-window blocks are
     its state, and dense prefix-cache retention is not supported.
-    With Mamba, not used on a node that consumes KV through a connector that
-    completes full-attention-only local hits (NIXL, Mooncake, MoRIIO). Other
-    setups run without it (with a warning)."""
+    Other setups run without it (with a warning). Liveness is judged from this
+    node's cache only: on a node that consumes KV through a connector that
+    restores a missing Mamba state (NIXL, Mooncake, MoRIIO), attention past
+    the last local state is evicted first although the connector could
+    complete a hit on it."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
