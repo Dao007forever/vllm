@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -43,6 +43,19 @@ if TYPE_CHECKING:
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixHitReads:
+    """What a prefix-cache hit at a block boundary `p` reads from a group, as
+    the group's `find_longest_cache_hit` checks it."""
+
+    kind: Literal["prefix", "window", "state"]
+    """`prefix`: every block before `p`. `window`: the blocks holding the
+    `window_tokens` tokens before `p` (every block before `p` if it is closer
+    to the start). `state`: the block ending at `p`, a state its writer may
+    still rewrite in place."""
+    window_tokens: int = 0
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -94,6 +107,20 @@ class SingleTypeKVCacheManager(ABC):
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         """Tokens before a step's first position to keep readable; 0 means no limit."""
         return 0
+
+    @classmethod
+    def prefix_hit_reads(cls, config: ManagerConfig) -> PrefixHitReads | None:
+        """What a prefix-cache hit reads from groups of this policy, for
+        `--free-dead-prefix-entries`; None if it is not a `PrefixHitReads`
+        shape. Not inherited: a subclass that does not declare it answers None,
+        since it may hit differently."""
+        return None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "prefix_hit_reads" not in cls.__dict__:
+            undeclared = SingleTypeKVCacheManager.__dict__["prefix_hit_reads"]
+            cls.prefix_hit_reads = undeclared  # type: ignore[method-assign]
 
     @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
@@ -892,6 +919,10 @@ class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @classmethod
+    def prefix_hit_reads(cls, config: ManagerConfig) -> PrefixHitReads | None:
+        return PrefixHitReads("prefix")
+
+    @classmethod
     def find_longest_cache_hit(
         cls,
         block_hashes: BlockHashList,
@@ -1121,6 +1152,15 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
         return params.sliding_window - 1 + params.extra_retained_tokens
+
+    @classmethod
+    def prefix_hit_reads(cls, config: ManagerConfig) -> PrefixHitReads | None:
+        params = config.params
+        assert isinstance(params, SlidingWindowManager.Params)
+        # The extra retained tokens are kept for re-prefill, not read by a hit.
+        return PrefixHitReads(
+            "window", cls.sliding_window_reach(config) - params.extra_retained_tokens
+        )
 
     @classmethod
     def max_admission_blocks(
@@ -2085,6 +2125,12 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_chunk_alignment: int = 1
 
     block_table_token_alignment: ClassVar[int | None] = None
+
+    @classmethod
+    def prefix_hit_reads(cls, config: ManagerConfig) -> PrefixHitReads | None:
+        params = config.params
+        assert isinstance(params, MambaManager.Params)
+        return PrefixHitReads("state") if params.enable_prefix_caching else None
 
     @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:

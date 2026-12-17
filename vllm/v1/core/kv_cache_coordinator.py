@@ -15,7 +15,6 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
-    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -726,25 +725,32 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     def _make_dead_tracker(
         self, kv_connector_completes_hybrid_hits: bool
     ) -> DeadEntryTracker | None:
-        """A tracker for models with full-attention groups and Mamba groups,
-        sliding-window groups or both, all in one block pool and hashed at their
-        block size, or with fine-grained (partial) hash hits on (full-attention
-        and Mamba blocks a multiple of the hash block size, no context
-        parallelism); None (with a warning) otherwise."""
+        """A tracker if every prefix-cacheable group's manager declares what a
+        hit reads (`SingleTypeKVCacheManager.prefix_hit_reads`): full-prefix
+        groups plus state groups, window groups or both, all in one block pool
+        and hashed at their block size; None (with a warning) otherwise. A
+        position inside a block is not modelled, so fine-grained (partial)
+        prefix-cache hits are not supported."""
         groups = self.kv_cache_config.kv_cache_groups
         managers = self.single_type_managers
-        # Plain full attention and sliding window only: subclasses (sinks,
-        # R-SWA, ...) hit differently.
-        attn = [
-            i for i, g in enumerate(groups) if g.manager_cls is FullAttentionManager
-        ]
-        swa = [i for i, g in enumerate(groups) if g.manager_cls is SlidingWindowManager]
-        state = [i for i, m in enumerate(managers) if isinstance(m, MambaManager)]
-        others = [
-            i
-            for i, g in enumerate(groups)
-            if g.prefix_cacheable and i not in attn + swa + state
-        ]
+        attn: list[int] = []
+        state: list[int] = []
+        swa_window_blocks: dict[int, int] = {}
+        undeclared: list[int] = []
+        uncached: list[int] = []
+        for i, (group, manager) in enumerate(zip(groups, managers)):
+            reads = group.manager_cls.prefix_hit_reads(group.manager_config)
+            if not group.prefix_cacheable:
+                if reads is not None:
+                    uncached.append(i)
+            elif reads is None:
+                undeclared.append(i)
+            elif reads.kind == "prefix":
+                attn.append(i)
+            elif reads.kind == "state":
+                state.append(i)
+            else:
+                swa_window_blocks[i] = cdiv(reads.window_tokens, manager.block_size)
         if kv_connector_completes_hybrid_hits and state:
             # The connector loads the Mamba state of a full-attention-only
             # local hit, so attention past the last local state can hit.
@@ -753,36 +759,24 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 "complete full-attention-only local hits on this node."
             )
             return None
-        fine_grained = self.enable_partial_hash_hits
-        # With partial hits, full-attention and Mamba blocks may span several
-        # hash blocks (sliding window cannot: it turns partial hits off).
-        hashed_at_block_size = swa if fine_grained else attn + swa + state
         reasons = self._dead_tracker_unsupported_reasons(
-            attn, swa, state, others, hashed_at_block_size
+            attn, state, swa_window_blocks, undeclared, uncached
         )
         if reasons:
             logger.warning(
                 "free_dead_prefix_entries is disabled for this model: %s. "
                 "(Attention groups %s, sliding-window groups %s, state groups "
-                "%s, other cacheable groups %s, block sizes %s, hash block "
-                "size %d.)",
+                "%s, undeclared cacheable groups %s, block sizes %s, hash "
+                "block size %d.)",
                 "; ".join(reasons),
                 attn,
-                swa,
+                swa_window_blocks,
                 state,
-                others,
+                undeclared,
                 [m.block_size for m in managers],
                 self.hash_block_size,
             )
             return None
-        swa_window_blocks = {}
-        for i in swa:
-            params = managers[i].manager_config.params
-            assert isinstance(params, SlidingWindowManager.Params)
-            # As `SlidingWindowManager.find_longest_cache_hit`.
-            swa_window_blocks[i] = cdiv(
-                params.sliding_window - 1, managers[i].block_size
-            )
         block_pool = managers[attn[0]].block_pool
         tracker = DeadEntryTracker(block_pool, attn, state, swa_window_blocks)
         block_pool.dead_tracker = tracker
@@ -798,17 +792,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     def _dead_tracker_unsupported_reasons(
         self,
         attn: list[int],
-        swa: list[int],
         state: list[int],
-        others: list[int],
-        hashed_at_block_size: list[int],
+        swa_window_blocks: dict[int, int],
+        undeclared: list[int],
+        uncached: list[int],
     ) -> list[str]:
         """Why the dead-entry tracker cannot model this layout (empty if it can)."""
         groups = self.kv_cache_config.kv_cache_groups
         managers = self.single_type_managers
-        fine_grained = self.enable_partial_hash_hits
         reasons: list[str] = []
-        if not state and not swa:
+        if not state and not swa_window_blocks:
             reasons.append(
                 "no Mamba or sliding-window groups (every cached attention "
                 "prefix can serve a hit, so nothing becomes dead)"
@@ -820,37 +813,31 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 "sliding window without Mamba under dense prefix-cache retention"
             )
         if not attn:
-            reasons.append("no plain full-attention group")
-        drafter = [
-            i
-            for i in others
-            if issubclass(groups[i].manager_cls, DFlashSlidingWindowManager)
-        ]
-        if drafter:
+            reasons.append("no full-attention group")
+        if undeclared:
+            names = sorted({groups[i].manager_cls.__name__ for i in undeclared})
             reasons.append(
-                f"the DFlash/DSpark drafter's sliding-window cache (groups "
-                f"{drafter}) is not modelled"
+                f"prefix-cacheable groups {undeclared} ({', '.join(names)}) do not "
+                "declare what a hit reads"
             )
-        if rest := [i for i in others if i not in drafter]:
-            names = sorted({groups[i].manager_cls.__name__ for i in rest})
+        if uncached:
             reasons.append(
-                f"other prefix-cacheable groups {rest} ({', '.join(names)}) are not "
-                "modelled"
+                f"groups {uncached} are left out of prefix caching (rebuilt by replay)"
             )
-        if any(isinstance(m, MambaManager) and not m.prefix_caching for m in managers):
-            reasons.append("Mamba prefix caching is off")
+        if empty := [i for i, n in swa_window_blocks.items() if n < 1]:
+            reasons.append(f"sliding-window groups {empty} have an empty hit window")
+        if longer := [i for i, m in enumerate(managers) if m.retains_longer_hit]:
+            reasons.append(f"groups {longer} keep prefixes longer than a local hit")
+        if replay := [i for i, g in enumerate(groups) if g.prefix_replay_tokens]:
+            reasons.append(f"groups {replay} replay tokens before a hit")
+        tracked = [*attn, *state, *swa_window_blocks]
         if attn and any(
-            managers[i].block_pool is not managers[attn[0]].block_pool
-            for i in attn + swa + state
+            managers[i].block_pool is not managers[attn[0]].block_pool for i in tracked
         ):
             reasons.append("the groups use more than one block pool")
-        if fine_grained:
-            # Positions inside a block (partial entries) are not modelled by
-            # the per-position tracker yet.
+        if self.enable_partial_hash_hits:
             reasons.append("fine-grained (partial) prefix-cache hits")
-        elif any(
-            managers[i].block_size != self.hash_block_size for i in hashed_at_block_size
-        ):
+        elif any(managers[i].block_size != self.hash_block_size for i in tracked):
             reasons.append(
                 "a block size differs from the hash block size and partial hash "
                 "hits are off"

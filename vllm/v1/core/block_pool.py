@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_events import (
@@ -110,10 +110,11 @@ class BlockHashToBlockMap:
     def tables(
         self,
     ) -> tuple[
-        dict[BlockHashWithGroupId, int], dict[BlockHashWithGroupId, dict[int, None]]
+        Mapping[BlockHashWithGroupId, int],
+        Mapping[BlockHashWithGroupId, Collection[int]],
     ]:
-        """The live key -> block id and key -> all block ids (keys cached by
-        several blocks) tables, for read-only lookups on hot paths."""
+        """Read-only views of the live key -> block id and key -> all block ids
+        (keys cached by several blocks) tables, for lookups on hot paths."""
         return self._cache, self._dup_ids
 
     def __len__(self) -> int:

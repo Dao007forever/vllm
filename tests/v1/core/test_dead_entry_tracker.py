@@ -19,6 +19,7 @@ from tests.v1.core.utils import (
 from vllm.distributed.kv_events import BlockRemoved
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.dead_entry_tracker import DeadEntryTracker
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -27,6 +28,12 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
     make_block_hash_with_group_id,
+)
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    PrefixHitReads,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -752,7 +759,97 @@ def test_declines_attention_only_models_with_a_dspark_drafter(monkeypatch):
     assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None
     [line] = [line for line in lines if "free_dead_prefix_entries" in line]
     assert "no Mamba or sliding-window groups" in line
-    assert "DFlash/DSpark drafter" in line
+    assert "DFlashSlidingWindowManager" in line
+
+
+# ---- what the managers declare a hit reads --------------------------------
+
+
+class _AttentionWithSinks(FullAttentionManager):
+    """A new full-attention variant that has not said how it hits."""
+
+
+class _StateWithLookback(MambaManager):
+    """A Mamba variant whose hit could read more than the state at it."""
+
+
+def _with_manager(config: KVCacheConfig, group_id: int, manager_config):
+    groups = list(config.kv_cache_groups)
+    groups[group_id] = replace(groups[group_id], manager_config=manager_config)
+    return replace(config, kv_cache_groups=groups)
+
+
+def _gated_manager(config: KVCacheConfig) -> KVCacheManager:
+    return KVCacheManager(
+        config,
+        max_model_len=8192,
+        scheduler_block_size=MANAGER_BLOCK_SIZE,
+        hash_block_size=MANAGER_BLOCK_SIZE,
+        enable_caching=True,
+        free_dead_prefix_entries=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "group_id,manager_config",
+    [
+        (ATTN_GROUP, _AttentionWithSinks.config()),
+        (0, _StateWithLookback.config(enable_prefix_caching=True)),
+    ],
+)
+def test_undeclared_manager_subclass_is_declined(monkeypatch, group_id, manager_config):
+    """A subclass does not inherit its parent's hit shape: it may hit
+    differently, so the tracker stays off and names it."""
+    import vllm.v1.core.kv_cache_coordinator as coordinator_module
+
+    lines: list[str] = []
+    monkeypatch.setattr(
+        coordinator_module.logger,
+        "warning",
+        lambda msg, *args: lines.append(msg % args),
+    )
+    config = _with_manager(hybrid_config(64), group_id, manager_config)
+    assert manager_config.manager_cls.prefix_hit_reads(manager_config) is None
+    manager = _gated_manager(config)
+    assert manager.dead_tracker is None and manager.block_pool.dead_tracker is None
+    [line] = [line for line in lines if "free_dead_prefix_entries" in line]
+    assert manager_config.manager_cls.__name__ in line
+
+
+def test_subclass_that_declares_its_hit_shape_is_tracked():
+    class Declared(_AttentionWithSinks):
+        @classmethod
+        def prefix_hit_reads(cls, config):
+            return PrefixHitReads("prefix")
+
+    config = _with_manager(hybrid_config(64), ATTN_GROUP, Declared.config())
+    manager = _gated_manager(config)
+    assert manager.dead_tracker is not None
+    assert manager.dead_tracker.attn == (ATTN_GROUP,)
+
+
+@pytest.mark.parametrize("extra_retained_tokens", [0, 20])
+def test_window_comes_from_the_declared_reach(extra_retained_tokens):
+    """The hit window is the group's `sliding_window_reach` without the
+    tokens retained only for re-prefill, in blocks: what
+    `find_longest_cache_hit` checks."""
+    sliding_window = 2 * MANAGER_BLOCK_SIZE + 5
+    swa_group = ATTN_GROUP + 1
+    config = _with_manager(
+        hybrid_config(64, sliding_window=sliding_window),
+        swa_group,
+        SlidingWindowManager.config(
+            sliding_window=sliding_window, extra_retained_tokens=extra_retained_tokens
+        ),
+    )
+    group = config.kv_cache_groups[swa_group]
+    assert group.sliding_window_reach == sliding_window - 1 + extra_retained_tokens
+    manager = _gated_manager(config)
+    assert manager.dead_tracker is not None
+    window = group.sliding_window_reach - extra_retained_tokens
+    assert manager.dead_tracker.swa_window_blocks == {
+        swa_group: cdiv(window, MANAGER_BLOCK_SIZE)
+    }
 
 
 # ---- full attention and sliding window, no Mamba ---------------------------

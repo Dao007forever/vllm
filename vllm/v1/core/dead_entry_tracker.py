@@ -10,8 +10,11 @@ that
 * has every A block up to p cached (in every A group),
 * has a cached state at p in every S group, and
 * has, in every W group, the blocks of the window ending at p cached: the
-  last `cdiv(sliding_window - 1, block_size)` blocks up to p, or every block
-  from the start if p is closer to it.
+  last blocks up to p that hold the group's hit window, or every block from
+  the start if p is closer to it.
+
+The groups' managers declare which of these a hit reads
+(`SingleTypeKVCacheManager.prefix_hit_reads`).
 
 A position whose states and windows are cached is *usable*. Without S groups
 the windows are the state. The tracker keeps one node per usable position,
@@ -82,6 +85,10 @@ def _suffix(group_id: int) -> bytes:
     return make_block_hash_with_group_id(BlockHash(b""), group_id)
 
 
+# A key's group suffix is `key[_SUFFIX_START:]`.
+_SUFFIX_START = -len(_suffix(0))
+
+
 class Node:
     """A usable position (or a formerly usable one with live children)."""
 
@@ -119,8 +126,7 @@ class DeadEntryTracker:
                 sliding-window groups: a position is then usable once its
                 windows are complete.
             swa_window_blocks: Sliding-window groups, each with the number of
-                contiguous blocks a hit needs (`cdiv(window - 1,
-                block_size)`).
+                contiguous blocks a hit needs.
 
         """
         self.block_pool = block_pool
@@ -198,7 +204,7 @@ class DeadEntryTracker:
             assert primary is not None
             extra = self._extra_keys.get(block.block_id)
             for key in (primary,) if extra is None else (primary, *extra):
-                sfx = key[-4:]
+                sfx = key[_SUFFIX_START:]
                 if sfx not in self._tracked_sfx:
                     continue
                 self._queued.discard(block.block_id)
@@ -376,7 +382,8 @@ class DeadEntryTracker:
                     queued.discard(block.block_id)
         for block in moved:
             assert block.block_hash is not None
-            self.num_freed[self._kind.get(block.block_hash[-4:], FREED_ATTN)] += 1
+            sfx = block.block_hash[_SUFFIX_START:]
+            self.num_freed[self._kind.get(sfx, FREED_ATTN)] += 1
 
     def _requeue(self, key: BlockHashWithGroupId) -> None:
         queued = self._queued
@@ -449,7 +456,7 @@ class DeadEntryTracker:
                     if users is None:
                         continue
                     affected = list(users) if isinstance(users, set) else [users]
-                    if key[-4:] in self._attn_sfx:
+                    if key[_SUFFIX_START:] in self._attn_sfx:
                         for node in affected:
                             self._kill(node)
                     else:

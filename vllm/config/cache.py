@@ -353,10 +353,10 @@ class CacheConfig:
     full-attention prefix lost a block, a full-attention block with no cached
     state at or below it, and a sliding-window block outside the window of
     every such state. Applies to hybrid models whose prefix-cached groups are
-    full attention plus Mamba, sliding window or both, in one block pool,
-    hashed at their block size or with fine-grained (partial) prefix-cache hits
-    (without context parallelism). Without Mamba, a position's sliding-window
-    blocks are its state, and dense prefix-cache retention is not supported.
+    plain full attention plus Mamba, sliding window or both, in one block pool
+    and hashed at their block size; fine-grained (partial) prefix-cache hits
+    are not supported. Without Mamba, a position's sliding-window blocks are
+    its state, and dense prefix-cache retention is not supported.
     With Mamba, not used on a node that consumes KV through a connector that
     completes full-attention-only local hits (NIXL, Mooncake, MoRIIO). Other
     setups run without it (with a warning)."""
