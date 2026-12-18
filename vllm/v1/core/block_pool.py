@@ -68,6 +68,18 @@ class BlockHashToBlockMap:
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
+    def get_all_blocks(self, key: BlockHashWithGroupId) -> list[KVCacheBlock]:
+        """Gets all cached blocks mapped to `key`."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is not None:
+            return [self._blocks[bid] for bid in dup_ids]
+        block_id = self._cache.get(key)
+        return [] if block_id is None else [self._blocks[block_id]]
+
+    def get_duplicate_ids(self, key: BlockHashWithGroupId) -> dict[int, None] | None:
+        """Return all block IDs sharing `key` if duplicated, else None."""
+        return self._dup_ids.get(key)
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         dup_ids = self._dup_ids.get(key)
@@ -175,6 +187,13 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Optional index hooks for logical checkpoint-aware eviction.
+        self.on_need_eviction: Callable[[int], None] | None = None
+        self.on_key_evicted: (
+            Callable[[BlockHashWithGroupId, BlockHashWithGroupId | None], None] | None
+        ) = None
+        self.is_key_live: Callable[[BlockHashWithGroupId], bool] | None = None
+        self._suppress_eviction_callback: bool = False
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -285,7 +304,9 @@ class BlockPool:
                     blk.block_hash_num_tokens is not None
                     and blk.block_hash_num_tokens < num_hash_tokens
                 )
-                removed_hashes = self._remove_cached_block_hashes(blk)
+                removed_hashes = self._remove_cached_block_hashes(
+                    blk, promoted_to=block_hash_with_group_id
+                )
                 self._emit_block_removed_events(removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
@@ -540,7 +561,9 @@ class BlockPool:
             and block.block_hash_num_tokens is not None
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
         ):
-            removed_hashes = self._remove_cached_block_hashes(block)
+            removed_hashes = self._remove_cached_block_hashes(
+                block, promoted_to=block_hash_with_group_id
+            )
             self._emit_block_removed_events(removed_hashes)
         self._insert_block_hash(
             block_hash_with_group_id,
@@ -623,6 +646,7 @@ class BlockPool:
     def _remove_cached_block_hashes(
         self,
         block: KVCacheBlock,
+        promoted_to: BlockHashWithGroupId | None = None,
     ) -> list[BlockHashWithGroupId]:
         # A block only has secondary hashes alongside a primary one.
         if block.block_hash is None:
@@ -632,12 +656,19 @@ class BlockPool:
         block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
 
         removed_hashes: list[BlockHashWithGroupId] = []
+        notify = self.on_key_evicted if not self._suppress_eviction_callback else None
         for block_hash in block_hashes:
             if (
                 self.cached_block_hash_to_block.pop(block_hash, block.block_id)
                 is not None
             ):
                 removed_hashes.append(block_hash)
+                if (
+                    notify is not None
+                    and self.cached_block_hash_to_block.get_one_block(block_hash)
+                    is None
+                ):
+                    notify(block_hash, promoted_to)
         block.reset_hash()
         return removed_hashes
 
@@ -692,7 +723,11 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
-        moved_hashes = self._remove_cached_block_hashes(src_block)
+        self._suppress_eviction_callback = True
+        try:
+            moved_hashes = self._remove_cached_block_hashes(src_block)
+        finally:
+            self._suppress_eviction_callback = False
         for block_hash in moved_hashes:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
@@ -713,6 +748,11 @@ class BlockPool:
         """
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+
+        if self.on_need_eviction is not None:
+            shortfall = num_blocks - self.free_block_queue.num_before_cached
+            if shortfall > 0:
+                self.on_need_eviction(shortfall)
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
@@ -768,6 +808,50 @@ class BlockPool:
             if block.ref_cnt == 0:
                 released.append(block)
         self.free_block_queue.append_n(released)
+
+    def _block_has_live_key(self, block: KVCacheBlock) -> bool:
+        """Whether any hash alias on `block` is marked live by `is_key_live`."""
+        is_key_live = self.is_key_live
+        if is_key_live is None:
+            return True
+        if block.block_hash is not None and is_key_live(block.block_hash):
+            return True
+        secondary = self.cached_block_hashes_by_block.get(block.block_id)
+        if secondary is not None:
+            return any(is_key_live(h) for h in secondary)
+        return False
+
+    def deprioritize_cached_blocks(self, blocks: Iterable[KVCacheBlock]) -> int:
+        """Demote free Zone-2 blocks with no live key to Zone 1, still hashed."""
+        moved: list[KVCacheBlock] = []
+        for block in blocks:
+            if (
+                block.ref_cnt == 0
+                and block._in_cached_zone
+                and block.prev_free_block is not None
+                and block.block_id not in self._reuse_watchers
+                and not self._block_has_live_key(block)
+            ):
+                self.free_block_queue.remove(block)
+                moved.append(block)
+        if moved:
+            self.free_block_queue.insert_before_cached(moved)
+        return len(moved)
+
+    def reprioritize_cached_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Move resurrected Zone-1 blocks back to the Zone-2 MRU tail."""
+        moved: list[KVCacheBlock] = []
+        for block in blocks:
+            if (
+                block.ref_cnt == 0
+                and not block._in_cached_zone
+                and block.prev_free_block is not None
+                and block.block_hash is not None
+            ):
+                self.free_block_queue.remove(block)
+                moved.append(block)
+        if moved:
+            self.free_block_queue.append_n(moved)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks so they are evicted after uncached blocks
@@ -830,6 +914,36 @@ class BlockPool:
         """Return whether a block can be mutated by its sole owner."""
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
 
+    def _demote_duplicate_blocks(
+        self,
+        block: KVCacheBlock,
+        blocks_to_deprioritize: list[KVCacheBlock],
+    ) -> bool:
+        """Demote free duplicates of `block`; return if another stays live."""
+        assert block.block_hash is not None
+        dups = self.cached_block_hash_to_block.get_duplicate_ids(block.block_hash)
+        if dups is None:
+            return False
+        other_live = False
+        for bid in dups:
+            if bid == block.block_id:
+                continue
+            other = self.blocks[bid]
+            if (
+                other.ref_cnt == 0
+                and other._in_cached_zone
+                and other.prev_free_block is not None
+                and bid not in self._reuse_watchers
+                and bid not in self.cached_block_hashes_by_block
+            ):
+                self.free_block_queue.remove(other)
+                blocks_to_deprioritize.append(other)
+            elif (
+                other.ref_cnt > 0 and bid not in self._unmaterialized_block_ids
+            ) or other._in_cached_zone:
+                other_live = True
+        return other_live
+
     def free_blocks(
         self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False
     ) -> None:
@@ -847,7 +961,9 @@ class BlockPool:
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []
+        blocks_to_deprioritize = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+        is_key_live = self.is_key_live
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -862,12 +978,31 @@ class BlockPool:
                     # LIFO reuse of non-cached blocks for better GPU locality,
                     # and of cached ones when asked to evict them first.
                     blocks_to_evict_first.append(block)
+                elif (
+                    is_key_live is not None
+                    and block.block_id not in self._reuse_watchers
+                    and (
+                        not self._block_has_live_key(block)
+                        or (
+                            block.block_id not in self._unmaterialized_block_ids
+                            and block.block_id not in self.cached_block_hashes_by_block
+                            and self._demote_duplicate_blocks(
+                                block, blocks_to_deprioritize
+                            )
+                        )
+                    )
+                ):
+                    # Still hashed (e.g. for Marconi junction detection or as a
+                    # duplicate physical copy), but evicted before unique Zone 2.
+                    blocks_to_deprioritize.append(block)
                 else:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
+        # Dead/demoted hashed blocks sit between uncached and live Zone-2 tail.
+        self.free_block_queue.insert_before_cached(blocks_to_deprioritize)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
         for pool, blocks in other_pools.items():
