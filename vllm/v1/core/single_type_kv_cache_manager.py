@@ -64,6 +64,10 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    # Whether blocks only ever append KV, so a block promoted from a partial
+    # key to a full one still serves the shorter prefix.
+    keeps_prefix_keys: ClassVar[bool] = False
+
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
@@ -685,6 +689,7 @@ class SingleTypeKVCacheManager(ABC):
             block_size=self.block_size,
             kv_cache_group_id=self.kv_cache_group_id,
             block_mask=block_mask,
+            keep_prefix_keys=self.keeps_prefix_keys,
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks

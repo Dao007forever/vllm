@@ -483,8 +483,14 @@ def test_evict_cached_block_removes_full_hash_and_partial_entry(
     assert pool.cached_block_hashes_by_block == {}
 
 
+@pytest.mark.parametrize("keep_prefix_keys", [False, True])
 @pytest.mark.parametrize("dcp_world_size", [1, 2, 4])
-def test_partial_block_promotes_to_direct_full_block_hash(dcp_world_size: int):
+def test_partial_block_promotes_to_direct_full_block_hash(
+    dcp_world_size: int, keep_prefix_keys: bool
+):
+    """A filled partial block gets the full hash. By default it loses the
+    partial key (with `BlockRemoved`); with `keep_prefix_keys` the partial key
+    stays as a secondary key, since full-attention blocks only append KV."""
     hash_block_size = 2
     block_size = 6 * dcp_world_size
     kv_cache_group_id = 0
@@ -495,6 +501,7 @@ def test_partial_block_promotes_to_direct_full_block_hash(dcp_world_size: int):
         num_gpu_blocks=3,
         enable_caching=True,
         hash_block_size=hash_block_size,
+        enable_kv_cache_events=True,
     )
     blocks = pool.get_new_blocks(2)
 
@@ -523,6 +530,7 @@ def test_partial_block_promotes_to_direct_full_block_hash(dcp_world_size: int):
     promoted_full_hash = full_hashes[1]
     assert promoted_full_hash == req.block_hashes[2 * block_size // hash_block_size - 1]
 
+    pool.take_events()
     pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -530,6 +538,15 @@ def test_partial_block_promotes_to_direct_full_block_hash(dcp_world_size: int):
         num_full_blocks=2,
         block_size=block_size,
         kv_cache_group_id=kv_cache_group_id,
+        keep_prefix_keys=keep_prefix_keys,
     )
     assert pool.get_cached_block(promoted_full_hash, [kv_cache_group_id]) == [blocks[1]]
-    assert pool.get_cached_block(partial_hash, [kv_cache_group_id]) is None
+    removed = [e for e in pool.take_events() if isinstance(e, BlockRemoved)]
+    if keep_prefix_keys:
+        assert pool.get_cached_block(partial_hash, [kv_cache_group_id]) == [blocks[1]]
+        assert not removed
+    else:
+        assert pool.get_cached_block(partial_hash, [kv_cache_group_id]) is None
+        assert [e.block_hashes for e in removed] == [
+            [kv_cache_utils.maybe_convert_block_hash(partial_hash)]
+        ]

@@ -94,6 +94,8 @@ class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
     enable_partial_hash_hits = False
+    block_pool_cls: type[BlockPool] = BlockPool
+    create_single_type_manager = staticmethod(create_single_type_manager)
 
     def __init__(
         self,
@@ -125,7 +127,7 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
-        self.block_pool = BlockPool(
+        self.block_pool = self.block_pool_cls(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
             hash_block_size=hash_block_size,
@@ -135,7 +137,7 @@ class KVCacheCoordinator(ABC):
         )
 
         self.single_type_managers = tuple(
-            create_single_type_manager(
+            self.create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,

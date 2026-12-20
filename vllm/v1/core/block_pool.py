@@ -68,6 +68,14 @@ class BlockHashToBlockMap:
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
+    def get_all_blocks(self, key: BlockHashWithGroupId) -> list[KVCacheBlock]:
+        """Gets all cached blocks mapped to `key`."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is not None:
+            return [self._blocks[bid] for bid in dup_ids]
+        block_id = self._cache.get(key)
+        return [] if block_id is None else [self._blocks[block_id]]
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         dup_ids = self._dup_ids.get(key)
@@ -223,6 +231,7 @@ class BlockPool:
         kv_cache_group_id: int,
         block_mask: list[bool] | None = None,
         materialized: bool = False,
+        keep_prefix_keys: bool = False,
     ) -> None:
         """Cache a list of full blocks for prefix caching.
         This function takes a list of blocks that will have their block hash
@@ -251,6 +260,9 @@ class BlockPool:
                 bytes on device from an earlier step (e.g. decode states cached
                 on free) and do not need to be treated as unmaterialized in the
                 current step.
+            keep_prefix_keys: Whether a block promoted from a partial key
+                keeps that key as a secondary one. True for groups whose
+                blocks only append KV, so the shorter prefix stays valid.
 
         """
         if num_cached_blocks >= num_full_blocks:
@@ -285,8 +297,16 @@ class BlockPool:
                     blk.block_hash_num_tokens is not None
                     and blk.block_hash_num_tokens < num_hash_tokens
                 )
-                removed_hashes = self._remove_cached_block_hashes(blk)
-                self._emit_block_removed_events(removed_hashes)
+                if keep_prefix_keys:
+                    self.cached_block_hashes_by_block.setdefault(
+                        blk.block_id, set()
+                    ).add(blk.block_hash)
+                    blk.reset_hash()
+                else:
+                    removed_hashes = self._remove_cached_block_hashes(
+                        blk, promoted_to=block_hash_with_group_id
+                    )
+                    self._emit_block_removed_events(removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
                 blk,
@@ -540,7 +560,9 @@ class BlockPool:
             and block.block_hash_num_tokens is not None
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
         ):
-            removed_hashes = self._remove_cached_block_hashes(block)
+            removed_hashes = self._remove_cached_block_hashes(
+                block, promoted_to=block_hash_with_group_id
+            )
             self._emit_block_removed_events(removed_hashes)
         self._insert_block_hash(
             block_hash_with_group_id,
@@ -623,7 +645,10 @@ class BlockPool:
     def _remove_cached_block_hashes(
         self,
         block: KVCacheBlock,
+        promoted_to: BlockHashWithGroupId | None = None,
     ) -> list[BlockHashWithGroupId]:
+        """Drop all keys of `block`. `promoted_to` names the key that replaces
+        them when a partial block is promoted (unused here; for subclasses)."""
         # A block only has secondary hashes alongside a primary one.
         if block.block_hash is None:
             return []

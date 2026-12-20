@@ -147,6 +147,8 @@ class KVCacheBlocks:
 
 
 class KVCacheManager:
+    get_kv_cache_coordinator = staticmethod(get_kv_cache_coordinator)
+
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
@@ -179,7 +181,7 @@ class KVCacheManager:
         # potential configs we could expose in the future.
         self.prefix_cache_stats = PrefixCacheStats() if collect_stats else None
 
-        self.coordinator = get_kv_cache_coordinator(
+        self.coordinator = self.get_kv_cache_coordinator(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=max_in_flight_tokens,
