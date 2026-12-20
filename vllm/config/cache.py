@@ -347,6 +347,10 @@ class CacheConfig:
     where a sibling request was observed to resume -- instead of only at the
     prompt tail. Off by default; only takes effect with prefix caching enabled
     and a prefix match unit smaller than the Mamba block size."""
+    enable_radix_prefix_cache: bool = False
+    """Use the radix checkpoint prefix cache manager and coordinator for hybrid
+    KV cache lookup and eviction. Disabled by default; enable to opt in instead
+    of the legacy block-mode coordinator."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -463,6 +467,7 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
+            "enable_radix_prefix_cache",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

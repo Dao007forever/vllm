@@ -1372,6 +1372,9 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
 
         return self.scheduler_adapter.reset_cache()
 
+    def scans_gpu_free_queue(self) -> bool:
+        return self.role == KVConnectorRole.SCHEDULER and bool(self.lazy_offload)
+
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         """Bind KV cache manager so we can pin blocks during stores."""
         self._kv_cache_manager = kv_cache_manager

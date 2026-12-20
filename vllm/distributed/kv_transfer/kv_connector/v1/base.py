@@ -621,6 +621,15 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def scans_gpu_free_queue(self) -> bool:
+        """Whether the connector picks blocks to offload by walking the GPU
+        block pool's free queue.
+
+        The radix prefix cache keeps idle checkpoint blocks off that queue, so
+        the scheduler uses the legacy KV cache manager with such a connector.
+        """
+        return False
+
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         """KV cache groups restored by this connector's load for `request`.
 

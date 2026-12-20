@@ -105,6 +105,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    enable_radix_prefix_cache: bool = CacheConfig.enable_radix_prefix_cache,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -172,6 +173,7 @@ def create_scheduler(
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
         enable_prefix_caching=enable_prefix_caching,
+        enable_radix_prefix_cache=enable_radix_prefix_cache,
     )
     kv_transfer_config = None
     if isinstance(use_kv_connector, MockKVConfig):
