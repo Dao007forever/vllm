@@ -1180,17 +1180,19 @@ def test_radix_lookup_connector_hits_and_sparse_sibling_boundary():
 
 
 def test_enable_radix_prefix_cache_opt_out_flag():
-    assert CacheConfig().enable_radix_prefix_cache is False
-    assert CacheConfig(enable_radix_prefix_cache=True).enable_radix_prefix_cache
+    assert CacheConfig().enable_radix_prefix_cache is True
+    assert (
+        CacheConfig(enable_radix_prefix_cache=False).enable_radix_prefix_cache is False
+    )
 
     parser = FlexibleArgumentParser()
     EngineArgs.add_cli_args(parser)
     default_args = EngineArgs.from_cli_args(parser.parse_args([]))
-    assert default_args.enable_radix_prefix_cache is False
-    opt_in_args = EngineArgs.from_cli_args(
-        parser.parse_args(["--enable-radix-prefix-cache"])
+    assert default_args.enable_radix_prefix_cache is True
+    opt_out_args = EngineArgs.from_cli_args(
+        parser.parse_args(["--no-enable-radix-prefix-cache"])
     )
-    assert opt_in_args.enable_radix_prefix_cache is True
+    assert opt_out_args.enable_radix_prefix_cache is False
 
     bs = 16
     cfg = _make_hybrid_kv_cache_config(bs, 32, ["full", "mamba"])

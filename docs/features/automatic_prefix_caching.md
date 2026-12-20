@@ -35,7 +35,7 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 For models that mix full attention with Mamba or sliding-window layers, prefix caching keeps a radix tree of resumable checkpoints: points where every KV cache group has the state needed to resume. A hit resumes at the longest checkpoint of the prompt. Idle blocks a checkpoint still needs count as free memory; when memory runs short, vLLM evicts whole checkpoints, superseded conversation turns first, then least recently used ones, and checkpoints of running requests last.
 
-It is off by default; enable it with `--enable-radix-prefix-cache`. Even when enabled, vLLM uses the block-level cache, and logs why, when the KV cache layout has no radix support, or when a KV connector offloads blocks in GPU free-queue order (lazy offload in `SimpleCPUOffloadConnector`, `UMBPStoreConnector` or `LMCacheMPConnector`).
+It is on by default. Disable it with `--no-enable-radix-prefix-cache` to use the block-level prefix cache. vLLM also uses the block-level cache, and logs why, when the KV cache layout has no radix support, or when a KV connector offloads blocks in GPU free-queue order (lazy offload in `SimpleCPUOffloadConnector`, `UMBPStoreConnector` or `LMCacheMPConnector`).
 
 ### Decode checkpoint alignment
 
