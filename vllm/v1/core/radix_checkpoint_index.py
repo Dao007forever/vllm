@@ -583,14 +583,21 @@ class RadixCheckpointIndex:
         parent_node: CheckpointNode | None,
         split_child: CheckpointNode,
         mid_node: CheckpointNode,
+        split_keys: tuple[
+            tuple[BlockHashWithGroupId, ...], tuple[BlockHashWithGroupId, ...]
+        ]
+        | None = None,
     ) -> None:
-        parent_tokens = parent_node.num_tokens if parent_node is not None else 0
-        moved_pfx, child_pfx = self._split_prefix_keys(
-            split_child.prefix_keys,
-            parent_tokens,
-            mid_node.num_tokens,
-            split_child.num_tokens,
-        )
+        if split_keys is None:
+            parent_tokens = parent_node.num_tokens if parent_node is not None else 0
+            moved_pfx, child_pfx = self._split_prefix_keys(
+                split_child.prefix_keys,
+                parent_tokens,
+                mid_node.num_tokens,
+                split_child.num_tokens,
+            )
+        else:
+            moved_pfx, child_pfx = split_keys
         self._unlink_child(parent_node, split_child)
         split_child.edge_hashes = split_child.edge_hashes[len(mid_node.edge_hashes) :]
         split_child.parent = mid_node.key
@@ -834,7 +841,7 @@ class RadixCheckpointIndex:
         if diverged:
             assert split_child is not None
             split_len = (matched - parent_tokens) // self._alignment
-            split_pfx, _ = self._split_prefix_keys(
+            split_pfx, child_pfx = self._split_prefix_keys(
                 split_child.prefix_keys,
                 parent_tokens,
                 matched,
@@ -861,7 +868,9 @@ class RadixCheckpointIndex:
             self._nodes_by_key[split_key] = split_node
             self._nodes_by_id[split_id] = split_node
             self._register_keys(split_id, split_pfx, [])
-            self._reparent_split_child(parent_node, split_child, split_node)
+            self._reparent_split_child(
+                parent_node, split_child, split_node, (split_pfx, child_pfx)
+            )
             self._policy.on_insert(self, split_node)
             parent_node = split_node
             parent_tokens = matched

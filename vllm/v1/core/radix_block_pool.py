@@ -100,14 +100,6 @@ class RadixBlockPool(BlockPool):
         self._apply_key_changes(changed, own_blocks)
         return None if node is None else node.key
 
-    def find_checkpoint(
-        self, block_hashes: Sequence[BlockHash], max_tokens: int, alignment: int
-    ) -> int:
-        """Length of the longest checkpoint of `block_hashes`, or 0."""
-        assert self._tree is not None
-        node = self._tree.find_checkpoint(block_hashes, max_tokens, alignment)
-        return 0 if node is None else node.num_tokens
-
     def find_checkpoint_and_prefix(
         self,
         block_hashes: Sequence[BlockHash],
