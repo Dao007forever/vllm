@@ -31,13 +31,19 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
+### Radix checkpoint cache
+
+For models that mix full attention with Mamba or sliding-window layers, prefix caching keeps a radix tree of resumable checkpoints: points where every KV cache group has the state needed to resume. A hit resumes at the longest checkpoint of the prompt. Idle blocks a checkpoint still needs count as free memory; when memory runs short, vLLM evicts whole checkpoints, superseded conversation turns first, then least recently used ones, and checkpoints of running requests last.
+
+It is on by default. Disable it with `--no-enable-radix-prefix-cache` to use the block-level prefix cache. vLLM also uses the block-level cache, and logs why, when the KV cache layout has no radix support, or when a KV connector offloads blocks in GPU free-queue order (lazy offload in `SimpleCPUOffloadConnector`, `UMBPStoreConnector` or `LMCacheMPConnector`).
+
 ### Decode checkpoint alignment
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
 
 ### Superseded Mamba state eviction
 
-With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
+With the block-level prefix cache (radix checkpoint cache disabled or unavailable), vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
 
 - **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.

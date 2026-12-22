@@ -47,6 +47,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.radix_kv_cache_manager import RadixKVCacheManager
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -386,7 +387,15 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
-        self.kv_cache_manager = KVCacheManager(
+        use_radix = self.cache_config.enable_radix_prefix_cache
+        if use_radix and self.connector and self.connector.scans_gpu_free_queue():
+            logger.info(
+                "Radix prefix cache disabled: the KV connector offloads "
+                "blocks in GPU free-queue order."
+            )
+            use_radix = False
+        kv_cache_manager_cls = RadixKVCacheManager if use_radix else KVCacheManager
+        self.kv_cache_manager = kv_cache_manager_cls(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,

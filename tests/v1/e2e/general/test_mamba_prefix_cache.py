@@ -1124,3 +1124,83 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
         del engine
         torch.accelerator.empty_cache()
         cleanup_dist_env_and_memory()
+
+
+def test_radix_prefix_cache_end_to_end(vllm_runner, monkeypatch):
+    """Multi-turn sessions of a hybrid model through `LLM`. The radix prefix
+    cache hits at least as much as the legacy cache with outputs close to a
+    run without prefix caching. With a quarter less room it evicts, still
+    hits, keeps its invariants and releases every block."""
+    from tests.models.utils import check_logprobs_close
+    from vllm.v1.core.radix_block_pool import RadixBlockPool
+
+    # In-process engine, so the test can inspect the block pool.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    params = SamplingParams(temperature=0.0, max_tokens=32, logprobs=5)
+    turns, prompts = [], [[] for _ in range(4)]
+    for turn in range(3):
+        prompts = [
+            p + [1000 + 100 * s + turn] * (1200 if turn == 0 else 400) + [7] * 32
+            for s, p in enumerate(prompts)
+        ]
+        turns.append(prompts)
+
+    def run(**kwargs):
+        with vllm_runner(
+            "Qwen/Qwen3.5-0.8B",
+            max_model_len=4096,
+            enforce_eager=True,
+            gpu_memory_utilization=0.4,
+            **kwargs,
+        ) as runner:
+            llm = runner.get_llm()
+            results = [
+                (
+                    (
+                        list(o.outputs[0].token_ids),
+                        o.outputs[0].text,
+                        o.outputs[0].logprobs,
+                    ),
+                    o.num_cached_tokens,
+                )
+                for prompts in turns
+                for o in llm.generate(
+                    [TokensPrompt(prompt_token_ids=p) for p in prompts],
+                    params,
+                    use_tqdm=False,
+                )
+            ]
+            scheduler = llm.llm_engine.engine_core.engine_core.scheduler
+            pool = scheduler.kv_cache_manager.block_pool
+            assert all(b.ref_cnt == 0 for b in pool.blocks if not b.is_null)
+            num_cached = sum(b.block_hash is not None for b in pool.blocks)
+            if kwargs.get("enable_radix_prefix_cache"):
+                assert isinstance(pool, RadixBlockPool) and pool.checkpoints_enabled
+                pool.check_invariants()
+            return results, num_cached
+
+    hits = lambda results: sum(hit for _, hit in results)  # noqa: E731
+    outputs = lambda results: [out for out, _ in results]  # noqa: E731
+    reference, _ = run(enable_prefix_caching=False)
+    legacy, _ = run(enable_prefix_caching=True, enable_radix_prefix_cache=False)
+    radix, num_cached = run(enable_prefix_caching=True, enable_radix_prefix_cache=True)
+    assert hits(radix) >= hits(legacy) and hits(radix) > 0
+    check_logprobs_close(
+        outputs_0_lst=outputs(reference),
+        outputs_1_lst=outputs(radix),
+        name_0="no_prefix_caching",
+        name_1="radix",
+    )
+
+    pressure, _ = run(
+        enable_prefix_caching=True,
+        enable_radix_prefix_cache=True,
+        num_gpu_blocks_override=num_cached * 3 // 4,
+    )
+    assert 0 < hits(pressure) <= hits(radix)
+    check_logprobs_close(
+        outputs_0_lst=outputs(reference),
+        outputs_1_lst=outputs(pressure),
+        name_0="no_prefix_caching",
+        name_1="radix_under_pressure",
+    )

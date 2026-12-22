@@ -338,6 +338,12 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
 
+    def scans_gpu_free_queue(self) -> bool:
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.lazy_offload
+        )
+
     def bind_kv_cache_manager(self, kv_cache_manager: Any) -> None:
         super().bind_kv_cache_manager(kv_cache_manager)
         assert self.connector_scheduler is not None
