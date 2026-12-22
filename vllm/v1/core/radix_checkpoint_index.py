@@ -36,8 +36,11 @@ class CheckpointNode:
     prefix_keys: tuple[BlockHashWithGroupId, ...]
     partial_prefix_keys: tuple[BlockHashWithGroupId, ...]
     window_keys: tuple[BlockHashWithGroupId, ...]
+    edge_hashes: tuple[BlockHash, ...]
     children: set[BlockHash] = field(default_factory=set)
+    edges: dict[BlockHash, CheckpointNode] = field(default_factory=dict)
     resumable: bool = True
+    is_split_node: bool = False
     pins: int = 0
     is_decode: bool = False
     is_branch_point: bool = False
@@ -228,15 +231,15 @@ class RadixCheckpointIndex:
         self._held_copies = held_copies
         self._prefix_groups = prefix_groups
         self._window_groups = window_groups
+        assert alignment_tokens > 0 and alignment_tokens % hash_block_size == 0
         self._alignment = alignment_tokens
         self._hash_block_size = hash_block_size
+        self._edge_step = alignment_tokens // hash_block_size
         self._policy: CheckpointEvictionPolicy = (
             policy if policy is not None else PreferRecentPromptsPolicy()
         )
 
         # Groups already carry DCP-scaled block sizes from coordinator init.
-        fa_sizes = [g.block_size for g in prefix_groups]
-        self._fa_split_alignment = math.lcm(*fa_sizes) if fa_sizes else 0
         win_sizes = [g.block_size for g in window_groups]
         self.dense_checkpoint_stride = (
             math.lcm(alignment_tokens, *win_sizes) if win_sizes else alignment_tokens
@@ -249,6 +252,7 @@ class RadixCheckpointIndex:
 
         self._nodes_by_key: dict[BlockHash, CheckpointNode] = {}
         self._nodes_by_id: dict[int, CheckpointNode] = {}
+        self._root_edges: dict[BlockHash, CheckpointNode] = {}
         # Most keys belong to a single node: store bare int to avoid set allocs.
         self._key_to_nodes: dict[BlockHashWithGroupId, int | set[int]] = gc_untrack({})
         # Read-only view for the pool: the keys some checkpoint needs.
@@ -462,25 +466,199 @@ class RadixCheckpointIndex:
                     win_keys.append(k)
         return tuple(win_keys), True
 
-    def _find_parent_node(
-        self, request: Request, num_tokens: int
-    ) -> CheckpointNode | None:
+    def _edge_slice(
+        self,
+        block_hashes: Sequence[BlockHash],
+        start_tokens: int,
+        end_tokens: int,
+    ) -> tuple[BlockHash, ...]:
+        h = self._hash_block_size
+        step = self._edge_step
+        return tuple(
+            block_hashes[start_tokens // h + step - 1 : end_tokens // h : step]
+        )
+
+    def _link_child(self, parent: CheckpointNode | None, child: CheckpointNode) -> None:
+        first_hash = child.edge_hashes[0]
+        if parent is None:
+            self._root_edges[first_hash] = child
+        else:
+            parent.children.add(child.key)
+            parent.edges[first_hash] = child
+
+    def _unlink_child(
+        self, parent: CheckpointNode | None, child: CheckpointNode
+    ) -> None:
+        first_hash = child.edge_hashes[0]
+        if parent is None:
+            self._root_edges.pop(first_hash, None)
+        else:
+            parent.children.discard(child.key)
+            parent.edges.pop(first_hash, None)
+
+    def _split_prefix_keys(
+        self,
+        child_prefix_keys: tuple[BlockHashWithGroupId, ...],
+        parent_tokens: int,
+        split_tokens: int,
+        child_tokens: int,
+    ) -> tuple[tuple[BlockHashWithGroupId, ...], tuple[BlockHashWithGroupId, ...]]:
+        if not child_prefix_keys:
+            return (), ()
+        head: list[BlockHashWithGroupId] = []
+        tail: list[BlockHashWithGroupId] = []
+        pos = 0
+        for group in self._prefix_groups:
+            ebs = group.block_size
+            ng = len(group.group_ids)
+            n_total = (child_tokens // ebs - parent_tokens // ebs) * ng
+            n_head = (split_tokens // ebs - parent_tokens // ebs) * ng
+            head.extend(child_prefix_keys[pos : pos + n_head])
+            tail.extend(child_prefix_keys[pos + n_head : pos + n_total])
+            pos += n_total
+        assert pos == len(child_prefix_keys)
+        return tuple(head), tuple(tail)
+
+    def _merge_prefix_keys(
+        self,
+        parent_prefix_keys: tuple[BlockHashWithGroupId, ...],
+        child_prefix_keys: tuple[BlockHashWithGroupId, ...],
+        gp_tokens: int,
+        parent_tokens: int,
+        child_tokens: int,
+    ) -> tuple[BlockHashWithGroupId, ...]:
+        if not parent_prefix_keys:
+            return child_prefix_keys
+        if not child_prefix_keys:
+            return parent_prefix_keys
+        if len(self._prefix_groups) == 1:
+            return parent_prefix_keys + child_prefix_keys
+        merged: list[BlockHashWithGroupId] = []
+        p_pos = c_pos = 0
+        for group in self._prefix_groups:
+            ebs = group.block_size
+            ng = len(group.group_ids)
+            n_p = (parent_tokens // ebs - gp_tokens // ebs) * ng
+            n_c = (child_tokens // ebs - parent_tokens // ebs) * ng
+            merged.extend(parent_prefix_keys[p_pos : p_pos + n_p])
+            merged.extend(child_prefix_keys[c_pos : c_pos + n_c])
+            p_pos += n_p
+            c_pos += n_c
+        assert p_pos == len(parent_prefix_keys) and c_pos == len(child_prefix_keys)
+        return tuple(merged)
+
+    def _collapse_split_node(self, node: CheckpointNode) -> CheckpointNode | None:
+        """Merge a redundant unary synthetic split node into its sole child."""
+        grandparent = self.get_parent(node)
+        gp_tokens = grandparent.num_tokens if grandparent is not None else 0
+        (child_key,) = node.children
+        child = self._nodes_by_key[child_key]
+        moved_pfx = node.prefix_keys
+        if moved_pfx:
+            merged_pfx = self._merge_prefix_keys(
+                moved_pfx,
+                child.prefix_keys,
+                gp_tokens,
+                node.num_tokens,
+                child.num_tokens,
+            )
+            self._register_keys(child.node_id, moved_pfx, [])
+            child.prefix_keys = merged_pfx
+        self._unlink_child(grandparent, node)
+        self._unlink_child(node, child)
+        child.edge_hashes = node.edge_hashes + child.edge_hashes
+        child.parent = node.parent
+        self._link_child(grandparent, child)
+        self._policy.on_remove(self, node)
+        self._nodes_by_key.pop(node.key, None)
+        self._nodes_by_id.pop(node.node_id, None)
+        for k in moved_pfx:
+            self._unregister_key(k, node.node_id)
+        node.prefix_keys = ()
+        self._policy.on_update(self, child)
+        return grandparent
+
+    def _reparent_split_child(
+        self,
+        parent_node: CheckpointNode | None,
+        split_child: CheckpointNode,
+        mid_node: CheckpointNode,
+    ) -> None:
+        parent_tokens = parent_node.num_tokens if parent_node is not None else 0
+        moved_pfx, child_pfx = self._split_prefix_keys(
+            split_child.prefix_keys,
+            parent_tokens,
+            mid_node.num_tokens,
+            split_child.num_tokens,
+        )
+        self._unlink_child(parent_node, split_child)
+        split_child.edge_hashes = split_child.edge_hashes[len(mid_node.edge_hashes) :]
+        split_child.parent = mid_node.key
+        self._link_child(mid_node, split_child)
+        if moved_pfx:
+            split_child.prefix_keys = child_pfx
+            for k in moved_pfx:
+                self._unregister_key(k, split_child.node_id)
+        mid_node.tips_below = self._count_tips_below(mid_node)
+        self._link_child(parent_node, mid_node)
+        self._policy.on_update(self, split_child)
+
+    def _walk_tree(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_tokens: int,
+        *,
+        hit_limit: int = 0,
+        hit_alignment: int = 0,
+        start_node: CheckpointNode | None = None,
+    ) -> tuple[
+        CheckpointNode | None, CheckpointNode | None, CheckpointNode | None, int
+    ]:
+        """Walk compressed edges top-down up to `max_tokens`.
+
+        Returns `(best_resumable, parent, split_child, matched_tokens)`.
+        When `split_child` is not None, the query matched `parent -> split_child`
+        partially up to `matched_tokens` (`parent < matched_tokens < split_child`).
+        """
         h = self._hash_block_size
         align = self._alignment
-        block_hashes = request.block_hashes
-        hint_key = self._req_last_checkpoint.get(request.request_id)
-        if (
-            hint_key is not None
-            and (hint := self._nodes_by_key.get(hint_key)) is not None
-            and 0 < hint.num_tokens < num_tokens
-            and hint.num_tokens <= len(block_hashes) * h
-            and block_hashes[hint.num_tokens // h - 1] == hint_key
-        ):
-            return hint
-        for t in range(num_tokens - align, 0, -align):
-            if (cand := self._nodes_by_key.get(block_hashes[t // h - 1])) is not None:
-                return cand
-        return None
+        step = self._edge_step
+        parent = start_node
+        best: CheckpointNode | None = None
+        t = start_node.num_tokens if start_node is not None else 0
+        edges = start_node.edges if start_node is not None else self._root_edges
+        while t + align <= max_tokens:
+            base_idx = (t + align) // h - 1
+            child = edges.get(block_hashes[base_idx])
+            if child is None:
+                return best, parent, None, t
+            if (
+                child.num_tokens <= max_tokens
+                and block_hashes[child.num_tokens // h - 1] == child.key
+            ):
+                parent = child
+                t = child.num_tokens
+                if (
+                    hit_limit
+                    and child.resumable
+                    and t <= hit_limit
+                    and t % hit_alignment == 0
+                ):
+                    best = child
+                edges = child.edges
+                continue
+            # First step matched; binary-search the monotonic chained prefix hashes.
+            limit_idx = min(len(child.edge_hashes), (max_tokens - t) // align)
+            lo, hi = 1, limit_idx
+            edge_hashes = child.edge_hashes
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if block_hashes[base_idx + mid * step] == edge_hashes[mid]:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            return best, parent, child, t + lo * align
+        return best, parent, None, t
 
     def _pin_node(self, request_id: str, node: CheckpointNode) -> None:
         pinned = self._req_pins.setdefault(request_id, set())
@@ -606,6 +784,7 @@ class RadixCheckpointIndex:
                 existing.window_keys = win_keys
                 existing.partial_prefix_keys = partial_keys
                 existing.resumable = True
+                existing.is_split_node = False
                 self._register_keys(existing.node_id, win_keys, newly_live)
                 self._register_keys(existing.node_id, partial_keys, newly_live)
                 self._revive_keys(newly_live)
@@ -620,15 +799,28 @@ class RadixCheckpointIndex:
                 self._policy.on_update(self, p)
             if not is_decode:
                 self._pin_node(request.request_id, existing)
-            self._record_request_checkpoint(request.request_id, existing)
+                self._record_request_checkpoint(request.request_id, existing)
             return existing
 
-        parent_node = self._find_parent_node(request, num_tokens)
+        hint_key = self._req_last_checkpoint.get(request.request_id)
+        start_node: CheckpointNode | None = None
+        if (
+            hint_key is not None
+            and (hint := self._nodes_by_key.get(hint_key)) is not None
+            and 0 < hint.num_tokens < num_tokens
+            and block_hashes[hint.num_tokens // h - 1] == hint_key
+        ):
+            start_node = hint
+        _, parent_node, split_child, matched = self._walk_tree(
+            block_hashes, num_tokens, start_node=start_node
+        )
         parent_tokens = parent_node.num_tokens if parent_node is not None else 0
+        diverged = split_child is not None and matched < num_tokens
+        effective_parent_tokens = matched if diverged else parent_tokens
         req_tok = max(request.num_tokens, num_tokens + 1)
 
         prefix_keys, partial_keys, ok_p = self._build_prefix_keys(
-            block_hashes, parent_tokens, num_tokens, pool_map
+            block_hashes, effective_parent_tokens, num_tokens, pool_map
         )
         if not ok_p:
             return None
@@ -639,6 +831,42 @@ class RadixCheckpointIndex:
             return None
 
         self._clock += 1
+        if diverged:
+            assert split_child is not None
+            split_len = (matched - parent_tokens) // self._alignment
+            split_pfx, _ = self._split_prefix_keys(
+                split_child.prefix_keys,
+                parent_tokens,
+                matched,
+                split_child.num_tokens,
+            )
+            split_id = self._next_node_id
+            self._next_node_id += 1
+            split_edge = split_child.edge_hashes[:split_len]
+            split_key = split_edge[-1]
+            split_node = CheckpointNode(
+                node_id=split_id,
+                key=split_key,
+                parent=parent_node.key if parent_node is not None else None,
+                num_tokens=matched,
+                prefix_keys=split_pfx,
+                partial_prefix_keys=(),
+                window_keys=(),
+                edge_hashes=split_edge,
+                resumable=False,
+                is_split_node=True,
+                is_branch_point=True,
+                last_accessed=self._clock,
+            )
+            self._nodes_by_key[split_key] = split_node
+            self._nodes_by_id[split_id] = split_node
+            self._register_keys(split_id, split_pfx, [])
+            self._reparent_split_child(parent_node, split_child, split_node)
+            self._policy.on_insert(self, split_node)
+            parent_node = split_node
+            parent_tokens = matched
+            split_child = None
+
         node_id = self._next_node_id
         self._next_node_id += 1
         node = CheckpointNode(
@@ -649,64 +877,28 @@ class RadixCheckpointIndex:
             prefix_keys=prefix_keys,
             partial_prefix_keys=partial_keys,
             window_keys=win_keys,
+            edge_hashes=self._edge_slice(block_hashes, parent_tokens, num_tokens),
             is_decode=is_decode,
             is_branch_point=is_branch_point,
             last_accessed=self._clock,
         )
-
-        # Split existing edges only at full FA block boundaries.
-        split_children: list[CheckpointNode] = []
-        if (
-            prefix_keys
-            and self._fa_split_alignment > 0
-            and num_tokens % self._fa_split_alignment == 0
-        ):
-            probe = prefix_keys[-1]
-            owners = self._key_to_nodes.get(probe)
-            cand_ids = (
-                (owners,)
-                if isinstance(owners, int)
-                else (tuple(owners) if owners is not None else ())
-            )
-            parent_key = node.parent
-            for cid in cand_ids:
-                cnode = self._nodes_by_id.get(cid)
-                if (
-                    cnode is not None
-                    and cnode.parent == parent_key
-                    and cnode.num_tokens > num_tokens
-                    and len(cnode.prefix_keys) >= len(prefix_keys)
-                    and cnode.prefix_keys[: len(prefix_keys)] == prefix_keys
-                ):
-                    split_children.append(cnode)
 
         self._nodes_by_key[key] = node
         self._nodes_by_id[node_id] = node
         if num_tokens > self.max_tokens:
             self.max_tokens = num_tokens
 
-        newly_live = []
+        newly_live: list[BlockHashWithGroupId] = []
         self._register_keys(node_id, prefix_keys, newly_live)
         self._register_keys(node_id, partial_keys, newly_live)
         self._register_keys(node_id, win_keys, newly_live)
 
-        for cnode in split_children:
-            if parent_node is not None:
-                parent_node.children.discard(cnode.key)
-            cnode.parent = key
-            node.children.add(cnode.key)
-            trimmed = cnode.prefix_keys[: len(prefix_keys)]
-            cnode.prefix_keys = cnode.prefix_keys[len(prefix_keys) :]
-            for k in trimmed:
-                self._unregister_key(k, cnode.node_id)
-            self._policy.on_update(self, cnode)
-
-        if len(node.children) >= 2:
-            node.is_branch_point = True
-        node.tips_below = self._count_tips_below(node)
+        if split_child is not None:
+            self._reparent_split_child(parent_node, split_child, node)
+        else:
+            self._link_child(parent_node, node)
 
         if parent_node is not None:
-            parent_node.children.add(key)
             if len(parent_node.children) >= 2:
                 parent_node.is_branch_point = True
             self._recompute_tips_upward(parent_node)
@@ -717,8 +909,32 @@ class RadixCheckpointIndex:
 
         if not is_decode:
             self._pin_node(request.request_id, node)
-        self._record_request_checkpoint(request.request_id, node)
+            self._record_request_checkpoint(request.request_id, node)
         return node
+
+    def find_checkpoint_and_prefix(
+        self,
+        block_hashes: Sequence[BlockHash],
+        hit_limit: int,
+        max_length: int,
+        alignment: int,
+    ) -> tuple[CheckpointNode | None, int]:
+        """Walk the radix tree top-down for the longest resumable checkpoint
+        <= `hit_limit` aligned to `alignment`, and the deepest prefix <=
+        `max_length` matched along an in-tree edge."""
+        if not self._root_edges:
+            return None, 0
+        h = self._hash_block_size
+        capped = round_down(min(max_length, len(block_hashes) * h), self._alignment)
+        if capped <= 0:
+            return None, 0
+        best, _, _, matched = self._walk_tree(
+            block_hashes,
+            capped,
+            hit_limit=round_down(min(hit_limit, capped), alignment),
+            hit_alignment=alignment,
+        )
+        return best, matched
 
     def find_checkpoint(
         self,
@@ -727,17 +943,10 @@ class RadixCheckpointIndex:
         alignment: int,
     ) -> CheckpointNode | None:
         """Find longest resumable checkpoint <= `max_length` aligned to `alignment`."""
-        if not self._nodes_by_key:
-            return None
-        h = self._hash_block_size
-        capped = min(max_length, self.max_tokens, len(block_hashes) * h)
-        end = round_down(capped, alignment) // h
-        step = alignment // h
-        for pos in range(end, 0, -step):
-            node = self._nodes_by_key.get(block_hashes[pos - 1])
-            if node is not None and node.resumable:
-                return node
-        return None
+        node, _ = self.find_checkpoint_and_prefix(
+            block_hashes, max_length, max_length, alignment
+        )
+        return node
 
     def on_hit_admitted(self, request_id: str, hit_key: BlockHash) -> None:
         """Touch and soft-pin the checkpoint when a request adopts its blocks."""
@@ -802,15 +1011,17 @@ class RadixCheckpointIndex:
             # Re-check any unpinned dead ancestor cascade once pins drop to 0.
             for nid in pinned:
                 node = self._nodes_by_id.get(nid)
-                if (
-                    node is not None
-                    and not node.resumable
-                    and not node.children
-                    and node.pins == 0
-                ):
+                if node is None or node.resumable or node.pins != 0:
+                    continue
+                if not node.children:
                     dead_keys: list[BlockHashWithGroupId] = []
                     self._remove_node(node, dead_keys)
                     self._release_dead_keys(dead_keys)
+                elif node.is_split_node and len(node.children) == 1:
+                    gp = self._collapse_split_node(node)
+                    if gp is not None:
+                        self._recompute_tips_upward(gp)
+                        self._policy.on_update(self, gp)
         return max_ckpt[1] if max_ckpt is not None else None
 
     def _remove_node(
@@ -840,16 +1051,30 @@ class RadixCheckpointIndex:
     def _detach_from_parent(
         self, node: CheckpointNode, dead_keys: list[BlockHashWithGroupId]
     ) -> None:
-        """Unlink `node`; remove its parent if it was only kept for `node`."""
-        parent = self.get_parent(node)
-        if parent is None:
-            return
-        parent.children.discard(node.key)
-        if not parent.resumable and not parent.children and parent.pins == 0:
-            self._remove_node(parent, dead_keys)
-        else:
+        """Unlink `node`; iteratively prune dead ancestors and collapse
+        redundant unary split nodes."""
+        curr = node
+        while True:
+            parent = self.get_parent(curr)
+            self._unlink_child(parent, curr)
+            if parent is None:
+                return
+            if not parent.resumable and not parent.children and parent.pins == 0:
+                self._drop_node(parent, dead_keys)
+                curr = parent
+                continue
+            if (
+                parent.is_split_node
+                and not parent.resumable
+                and parent.pins == 0
+                and len(parent.children) == 1
+            ):
+                parent = self._collapse_split_node(parent)
+                if parent is None:
+                    return
             self._recompute_tips_upward(parent)
             self._policy.on_update(self, parent)
+            return
 
     def _evict_node_window(self, node: CheckpointNode) -> None:
         dead_keys: list[BlockHashWithGroupId] = []
@@ -886,6 +1111,7 @@ class RadixCheckpointIndex:
         for curr in reversed(order):
             self._drop_node(curr, dead_keys)
             curr.children.clear()
+            curr.edges.clear()
         self._detach_from_parent(root, dead_keys)
         self._release_dead_keys(dead_keys)
 
@@ -991,6 +1217,7 @@ class RadixCheckpointIndex:
         """Clear all checkpoint state on prefix-cache reset."""
         self._nodes_by_key.clear()
         self._nodes_by_id.clear()
+        self._root_edges.clear()
         self._key_to_nodes.clear()
         self._req_pins.clear()
         self._req_last_checkpoint.clear()
@@ -1008,18 +1235,46 @@ class RadixCheckpointIndex:
             for nid in pinned_ids:
                 expected_pins[nid] = expected_pins.get(nid, 0) + 1
 
+        expected_roots: dict[BlockHash, CheckpointNode] = {}
         for key, node in self._nodes_by_key.items():
             assert node.key == key
             assert self._nodes_by_id.get(node.node_id) is node
             assert node.pins == expected_pins.get(node.node_id, 0)
+            parent_tokens = 0
             if node.parent is not None:
                 p = self._nodes_by_key[node.parent]
                 assert key in p.children
+                assert p.edges.get(node.edge_hashes[0]) is node
+                parent_tokens = p.num_tokens
+            else:
+                expected_roots[node.edge_hashes[0]] = node
+            assert node.num_tokens > parent_tokens
+            assert len(node.edge_hashes) == (
+                (node.num_tokens - parent_tokens) // self._alignment
+            )
+            assert node.edge_hashes[-1] == key
+            expected_pfx_len = sum(
+                (node.num_tokens // g.block_size - parent_tokens // g.block_size)
+                * len(g.group_ids)
+                for g in self._prefix_groups
+            )
+            assert len(node.prefix_keys) == expected_pfx_len
+            assert len(node.edges) == len(node.children)
+            if node.is_split_node:
+                assert not node.resumable and (len(node.children) >= 2 or node.pins > 0)
+            for eh, child in node.edges.items():
+                assert child.key in node.children
+                assert self._nodes_by_key[child.key] is child
+                assert child.parent == key
+                assert child.edge_hashes[0] == eh
             for ck in node.children:
                 assert self._nodes_by_key[ck].parent == key
             for k in (*node.prefix_keys, *node.partial_prefix_keys, *node.window_keys):
                 expected_owners.setdefault(k, set()).add(node.node_id)
 
+        assert self._root_edges == expected_roots
+        assert set(self._req_last_checkpoint) <= set(self._req_pins)
+        assert set(self._req_max_checkpoint) <= set(self._req_pins)
         assert set(self._key_to_nodes) == set(expected_owners)
         for k, owners in self._key_to_nodes.items():
             owner_set = {owners} if isinstance(owners, int) else owners

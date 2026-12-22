@@ -178,14 +178,15 @@ class RadixHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                     blocks,
                 )
 
-        hit = self._find_resolved_checkpoint(
-            block_hashes, limit, num_request_tokens, blocks
+        hit, matched = self._find_resolved_checkpoint(
+            block_hashes, limit, end, num_request_tokens, blocks
         )
         shared = hit
         if hit < end and self.limited_context_groups and self.full_context_groups:
             group = self.full_context_groups[0]
+            fa_start = max(hit, round_down(matched, max(group.block_size, alignment)))
             shared = extend_full_context_hit(
-                group, self.block_pool, block_hashes, hit, end, alignment
+                group, self.block_pool, block_hashes, fa_start, end, alignment
             )
             boundary = min(shared, limit)
             if (
@@ -204,27 +205,32 @@ class RadixHybridKVCacheCoordinator(HybridKVCacheCoordinator):
     def _find_resolved_checkpoint(
         self,
         block_hashes: Sequence[BlockHash],
+        hit_limit: int,
         max_length: int,
         num_request_tokens: int,
         blocks_by_group: list[list[KVCacheBlock]],
         *,
         local: bool = True,
-    ) -> int:
-        """Length of the longest checkpoint whose blocks resolve into
-        `blocks_by_group`, or 0. A checkpoint that does not resolve is dropped
-        so it stops shadowing shorter ones."""
+    ) -> tuple[int, int]:
+        """Longest checkpoint <= `hit_limit` whose blocks resolve into
+        `blocks_by_group`, and deepest in-tree prefix <= `max_length`.
+
+        A checkpoint that does not resolve is dropped so it stops shadowing
+        shorter ones, and the matched prefix is recomputed after mutation.
+        """
         pool = self.block_pool
+        alignment = self._cache_hit_alignment_tokens
         for _ in range(_MAX_UNRESOLVED_CHECKPOINTS):
-            hit = pool.find_checkpoint(
-                block_hashes, max_length, self._cache_hit_alignment_tokens
+            hit, matched = pool.find_checkpoint_and_prefix(
+                block_hashes, hit_limit, max_length, alignment
             )
             if not hit or self._resolve_blocks_at(
                 hit, block_hashes, num_request_tokens, blocks_by_group, local=local
             ):
-                return hit
+                return hit, matched
             pool.drop_checkpoint(block_hashes[hit // self.hash_block_size - 1])
-            max_length = hit - 1
-        return 0
+            hit_limit = hit - 1
+        return 0, 0
 
     def _resolve_blocks_at(
         self,
@@ -452,11 +458,11 @@ class RadixHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         self._last_shared_boundary.pop(req_id, None)
         self._decode_window_cached_at.pop(req_id, None)
         # Release pins before indexing decode so the decode tip is touched
-        # after the prompt tip. The scheduler frees a preempted request before
-        # marking it, so any unfinished request counts as preempted.
-        max_prompt_key = pool.release_checkpoints(
-            req_id, preempted=not request.is_finished()
-        )
+        # after the prompt tip. Scheduler._preempt_request frees blocks while
+        # status is still RUNNING (setting PREEMPTED right after); failed
+        # remote KV loads free WAITING_FOR_REMOTE_KVS and are not preemptions.
+        preempted = request.status in (RequestStatus.RUNNING, RequestStatus.PREEMPTED)
+        max_prompt_key = pool.release_checkpoints(req_id, preempted=preempted)
         decode_key = None
         if request.status != RequestStatus.FINISHED_ABORTED:
             processed = max(
@@ -532,8 +538,8 @@ class RadixHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         enabled = self.block_pool.checkpoints_enabled
         start = 0
         if enabled:
-            start = self._find_resolved_checkpoint(
-                block_hashes, end, num_request_tokens, blocks, local=False
+            start, _ = self._find_resolved_checkpoint(
+                block_hashes, end, end, num_request_tokens, blocks, local=False
             )
 
         hit_lengths = [0] * len(managers)

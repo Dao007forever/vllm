@@ -108,6 +108,21 @@ class RadixBlockPool(BlockPool):
         node = self._tree.find_checkpoint(block_hashes, max_tokens, alignment)
         return 0 if node is None else node.num_tokens
 
+    def find_checkpoint_and_prefix(
+        self,
+        block_hashes: Sequence[BlockHash],
+        hit_limit: int,
+        max_tokens: int,
+        alignment: int,
+    ) -> tuple[int, int]:
+        """Longest resumable checkpoint <= `hit_limit` and deepest in-tree
+        prefix <= `max_tokens`."""
+        assert self._tree is not None
+        node, matched = self._tree.find_checkpoint_and_prefix(
+            block_hashes, hit_limit, max_tokens, alignment
+        )
+        return (0 if node is None else node.num_tokens), matched
+
     def drop_checkpoint(self, key: BlockHash) -> None:
         """Stop offering the checkpoint at `key` as a hit."""
         assert self._tree is not None
