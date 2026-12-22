@@ -28,6 +28,7 @@ from vllm.distributed.kv_events import BlockRemoved
 from vllm.engine.arg_utils import EngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -36,6 +37,7 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
     maybe_convert_block_hash,
 )
+from vllm.v1.core.prefix_cache_lookup import extend_full_context_hit
 from vllm.v1.core.radix_block_pool import RadixBlockPool
 from vllm.v1.core.radix_checkpoint_index import (
     PreferRecentPromptsPolicy,
@@ -1122,6 +1124,541 @@ def test_hit_on_another_copy_moves_the_hold_to_it():
 
     pool.get_new_blocks(pool.get_num_free_blocks())
     assert _index(mgr).has_checkpoint(r2.block_hashes[1])
+
+
+def test_partial_checkpoint_splits_existing_edge_and_top_down_lookup():
+    """A partial checkpoint inserted after a deeper descendant splits that
+    edge at the partial boundary so top-down lookup finds it."""
+    hash_bs, full_bs = 16, 64
+    mgr = make_radix_kv_cache_manager(
+        _make_hybrid_kv_cache_config(full_bs, 64, ["full", "mamba"]),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_bs,
+        retention_interval=0,
+        num_hash_lookahead_tokens=1,
+    )
+    pool = _pool(mgr)
+    idx = _index(mgr)
+    assert mgr.enable_partial_hash_hits
+
+    def req(rid: str, toks: list[int]):
+        return make_request(rid, toks, hash_bs, sha256, num_hash_lookahead_tokens=1)
+
+    base = list(range(1, 260))
+    r_deep = req("deep", base)
+    assert _run_finished(mgr, r_deep, [256, len(base)]) == 0
+    deep_node = idx._nodes_by_key[r_deep.block_hashes[256 // hash_bs - 1]]
+    assert deep_node.parent is None and len(deep_node.prefix_keys) == 4
+
+    # Insert partial checkpoint at 80 (inside FA block 1) after deep@256 exists.
+    r_part = req("part", base[:82])
+    assert _run_finished(mgr, r_part, [80, 82]) == 0
+    part_key = r_part.block_hashes[80 // hash_bs - 1]
+    part_node = idx._nodes_by_key[part_key]
+    assert part_node.parent is None
+    assert deep_node.parent == part_key
+    assert deep_node.key in part_node.children
+    assert len(part_node.prefix_keys) == 1
+    assert len(deep_node.prefix_keys) == 3
+    pool.check_invariants()
+
+    # Fork sharing 144 tokens (+1 lookahead) resumes at partial@80 and still
+    # reports the FA shared-prefix boundary at 128.
+    fork = req("fork", base[:145] + list(range(5000, 5060)))
+    _, hit, junc = mgr.get_computed_blocks(fork)
+    assert hit == 80 and junc == 128
+
+
+def test_mid_edge_divergence_creates_branch_split_node_revives_and_cascades():
+    """Two siblings diverging mid-edge create a non-resumable branch split
+    node that can later be revived in-place and cascades away when empty."""
+    hash_bs, full_bs = 16, 64
+    mgr = make_radix_kv_cache_manager(
+        _make_hybrid_kv_cache_config(full_bs, 64, ["full", "mamba"]),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_bs,
+        retention_interval=0,
+        num_hash_lookahead_tokens=1,
+    )
+    pool = _pool(mgr)
+    idx = _index(mgr)
+
+    def req(rid: str, toks: list[int]):
+        return make_request(rid, toks, hash_bs, sha256, num_hash_lookahead_tokens=1)
+
+    base = list(range(1, 260))
+    r1 = req("r1", base)
+    assert _run_finished(mgr, r1, [256, len(base)]) == 0
+    k1 = r1.block_hashes[256 // hash_bs - 1]
+
+    # Sibling shares 144 tokens (+1 lookahead), diverges mid-FA-block, and
+    # finishes without checkpointing at 144 (suppress Marconi junction).
+    r2 = req("r2", base[:145] + list(range(2000, 2050)))
+    blocks2, hit2, junc2 = mgr.get_computed_blocks(r2)
+    assert hit2 == 0 and junc2 == 128
+    assert mgr.allocate_slots(r2, 192, 0, blocks2) is not None
+    r2.num_computed_tokens = 192
+    mgr.new_step_starts()
+    assert mgr.allocate_slots(r2, len(r2.all_token_ids) - 192) is not None
+    r2.num_computed_tokens = len(r2.all_token_ids)
+    mgr.new_step_starts()
+    r2.status = RequestStatus.FINISHED_STOPPED
+    mgr.free(r2)
+    k2 = r2.block_hashes[192 // hash_bs - 1]
+
+    split_key = r1.block_hashes[144 // hash_bs - 1]
+    split_node = idx._nodes_by_key[split_key]
+    assert not split_node.resumable and split_node.is_branch_point
+    assert split_node.num_tokens == 144
+    assert split_node.children == {k1, k2}
+    assert len(split_node.prefix_keys) == 2
+    assert idx._nodes_by_key[k1].parent == split_key
+    assert idx._nodes_by_key[k2].parent == split_key
+    assert _tier(idx, split_node) == 0
+    pool.check_invariants()
+
+    # Lookup resolves both leaves and skips the non-resumable split node.
+    assert mgr.get_computed_blocks(req("p1", base + [9]))[1] == 256
+    assert mgr.get_computed_blocks(req("p2", list(r2.all_token_ids) + [9]))[1] == 192
+    _, hit3, junc3 = mgr.get_computed_blocks(
+        req("p3", base[:145] + list(range(4000, 4050)))
+    )
+    assert hit3 == 0 and junc3 == 128
+
+    # Revive the split node in-place by checkpointing at 144.
+    r_rev = req("rev", base[:146])
+    assert _run_finished(mgr, r_rev, [144, 146]) == 0
+    assert idx._nodes_by_key[split_key] is split_node and split_node.resumable
+    assert not split_node.is_split_node
+    assert (
+        mgr.get_computed_blocks(req("p4", base[:145] + list(range(6000, 6050))))[1]
+        == 144
+    )
+    pool.check_invariants()
+
+    # Drain all blocks: leaves and the split node cascade away cleanly.
+    taken = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert not idx._nodes_by_key and not idx._root_edges
+    pool.free_blocks(taken)
+    pool.check_invariants()
+
+
+def test_repeated_fork_eviction_collapses_split_nodes_and_deep_cascade_is_iterative():
+    """Evicting forks off a retained path collapses redundant unary split
+    nodes, and cascading upward through >500 dead ancestors does not recurse."""
+    hash_bs, full_bs = 16, 64
+    mgr = make_radix_kv_cache_manager(
+        _make_hybrid_kv_cache_config(full_bs, 96, ["full", "mamba"]),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=hash_bs,
+        retention_interval=0,
+        num_hash_lookahead_tokens=1,
+    )
+    pool = _pool(mgr)
+    idx = _index(mgr)
+
+    def req(rid: str, toks: list[int]):
+        return make_request(rid, toks, hash_bs, sha256, num_hash_lookahead_tokens=1)
+
+    base = list(range(1, 325))
+    main_req = req("main", base)
+    main_req.status = RequestStatus.RUNNING
+    blocks_m, _, _ = mgr.get_computed_blocks(main_req)
+    assert mgr.allocate_slots(main_req, 320, 0, blocks_m) is not None
+    main_req.num_computed_tokens = 320
+    mgr.new_step_starts()
+    assert len(idx._nodes_by_key) == 1
+
+    # Fork at successively deeper 16-token boundaries and evict each fork.
+    for i in range(1, 16):
+        cut = i * hash_bs + 1
+        end = (cut // full_bs + 1) * full_bs
+        fork = req(
+            f"f{i}", base[:cut] + [100000 + i * 100 + j for j in range(end - cut + 2)]
+        )
+        b_f, hit_f, _ = mgr.get_computed_blocks(fork)
+        assert hit_f == 0
+        assert mgr.allocate_slots(fork, end, 0, b_f) is not None
+        fork.num_computed_tokens = end
+        mgr.new_step_starts()
+        fork.status = RequestStatus.FINISHED_STOPPED
+        mgr.free(fork)
+        assert len(idx._nodes_by_key) == 3  # main, fork, and split node
+        pool._evict_next()
+        assert len(idx._nodes_by_key) == 1  # split node collapsed back into main
+        pool.check_invariants()
+
+    assert mgr.get_computed_blocks(req("probe", base + [9]))[1] == 320
+    main_req.status = RequestStatus.FINISHED_STOPPED
+    mgr.free(main_req)
+    taken = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert not idx._nodes_by_key and not idx._root_edges and not idx._key_to_nodes
+    pool.free_blocks(taken)
+    pool.check_invariants()
+
+    # Part 2: genuinely deep non-resumable ancestor chain (>500 levels) cascades
+    # iteratively without hitting Python's recursion limit.
+    bs = 16
+    depth = 600
+    deep_mgr = make_radix_kv_cache_manager(
+        _make_hybrid_kv_cache_config(bs, depth * 2 + 16, ["full", "mamba"]),
+        max_model_len=depth * bs + 64,
+        enable_caching=True,
+        hash_block_size=bs,
+        retention_interval=None,
+    )
+    deep_pool = _pool(deep_mgr)
+    deep_idx = _index(deep_mgr)
+    deep_toks = list(range(1, depth * bs + 2))
+    r_deep = make_request("deep", deep_toks, bs, sha256)
+    chunks = [i * bs for i in range(1, depth + 1)] + [len(deep_toks)]
+    assert _run_finished(deep_mgr, r_deep, chunks) == 0
+    assert len(deep_idx._nodes_by_key) == depth
+
+    interior_mamba_ids = set()
+    for h_key in r_deep.block_hashes[: depth - 1]:
+        blks = deep_pool.get_cached_block(h_key, [1])
+        assert blks is not None
+        interior_mamba_ids.add(blks[0].block_id)
+    deep_pool.evict_blocks(interior_mamba_ids)
+    assert len(deep_idx._nodes_by_key) == depth
+    assert sum(n.resumable for n in deep_idx._nodes_by_key.values()) == 1
+    assert (
+        deep_mgr.get_computed_blocks(
+            make_request("deep_probe", deep_toks + [9], bs, sha256)
+        )[1]
+        == depth * bs
+    )
+    deep_pool.check_invariants()
+
+    leaf_mamba = deep_pool.get_cached_block(r_deep.block_hashes[depth - 1], [1])
+    assert leaf_mamba is not None
+    deep_pool.evict_blocks({leaf_mamba[0].block_id})
+    assert (
+        not deep_idx._nodes_by_key
+        and not deep_idx._root_edges
+        and not deep_idx._key_to_nodes
+    )
+    deep_pool.check_invariants()
+
+
+def test_finished_decode_checkpoint_does_not_leak_request_metadata():
+    """Saving a final decode checkpoint on free must keep the checkpoint
+    reusable without leaving request IDs in `_req_last_checkpoint`,
+    `_req_max_checkpoint`, or `_req_pins`."""
+    bs = 16
+    mgr = make_radix_kv_cache_manager(
+        _make_hybrid_kv_cache_config(bs, 64, ["full", "mamba"]),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=bs,
+        retention_interval=0,
+    )
+    pool = _pool(mgr)
+    idx = _index(mgr)
+
+    prompt = list(range(1, 20))
+    # Request 1 creates a fresh decode checkpoint at 32.
+    r1 = make_request("dec1", prompt, bs, sha256)
+    assert _run_finished(mgr, r1, [16, len(prompt)], decode_steps=20) == 0
+    assert not idx._req_last_checkpoint
+    assert not idx._req_max_checkpoint
+    assert not idx._req_pins
+    pool.check_invariants()
+
+    # Request 2 hits the same prompt + identical decode tokens, exercising the
+    # existing-node path for a reused decode tip.
+    r2 = make_request("dec2", prompt, bs, sha256)
+    assert _run_finished(mgr, r2, [16, len(prompt)], decode_steps=20) == 16
+    assert not idx._req_last_checkpoint
+    assert not idx._req_max_checkpoint
+    assert not idx._req_pins
+    pool.check_invariants()
+
+    turn2 = make_request("t2", list(r1.all_token_ids[:32]) + [999, 998], bs, sha256)
+    assert mgr.get_computed_blocks(turn2)[1] == 32
+
+
+def test_short_window_decode_boundary_under_allocation_pressure():
+    """Early-hashed short-SWA blocks are unheld until free; if memory pressure
+    recycles them before free, freeing falls back to the prompt checkpoint
+    cleanly without breaking invariants."""
+    hash_bs = 4
+    mgr = _inkling_manager()
+    pool = _pool(mgr)
+    turn1 = make_request("t1", list(range(1, 130)), hash_bs, sha256)
+    assert _run_prompt(mgr, turn1) == 0
+    for s in range(70):
+        turn1.append_output_token_ids(5000 + s)
+        assert mgr.allocate_slots(turn1, 1) is not None
+        turn1.num_computed_tokens += 1
+        mgr.new_step_starts()
+    # Drain the free queue while turn1 is still decoding, recycling the
+    # unheld 4-token SWA block hashed at boundary 192.
+    taken = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    turn1.status = RequestStatus.FINISHED_STOPPED
+    mgr.free(turn1)
+    pool.free_blocks(taken)
+    pool.check_invariants()
+
+    turn2 = make_request("t2", [*turn1.all_token_ids, 999, 998], hash_bs, sha256)
+    assert mgr.get_computed_blocks(turn2)[1] == 128
+
+
+def test_top_down_lookup_with_draft_limit_below_shared_prefix():
+    """When a draft group (DFlash) caps `limit` below the FA shared prefix,
+    top-down lookup respects `limit` for `hit` while returning the full FA
+    `shared_prefix_boundary`."""
+    bs = 16
+    cfg = KVCacheConfig(
+        num_blocks=96,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=bs, num_kv_heads=1, head_size=1, dtype=torch.float16
+                ),
+            ),
+            new_kv_cache_group(
+                ["dflash"],
+                _dflash_layer(
+                    sliding_window=32,
+                    num_speculative_tokens=4,
+                    block_size=bs,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                ),
+            ),
+            new_kv_cache_group(
+                ["swa"],
+                _swa_layer(
+                    block_size=bs,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                    sliding_window=32,
+                ),
+            ),
+        ],
+    )
+    mgr = make_radix_kv_cache_manager(
+        cfg,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=bs,
+        retention_interval=0,
+    )
+    pool = _pool(mgr)
+    coord = mgr.coordinator
+    assert isinstance(coord, RadixHybridKVCacheCoordinator)
+
+    toks = list(range(1, 132))
+    r1 = make_request("d1", toks[:66], bs, sha256)
+    assert _run_finished(mgr, r1, [64, 66]) == 0
+    r2 = make_request("d2", toks, bs, sha256)
+    assert _run_finished(mgr, r2, [128, len(toks)]) == 64
+
+    dflash_blk = pool.get_cached_block(r2.block_hashes[7], [1])
+    assert dflash_blk is not None
+    pool.evict_blocks({dflash_blk[0].block_id})
+
+    probe = make_request("probe", toks[:128] + [9999, 9998], bs, sha256)
+    blocks, hit, junc = mgr.get_computed_blocks(probe)
+    assert hit == 64 and junc == 128
+    assert len(blocks.blocks[1]) == hit // bs
+    ref_shared = extend_full_context_hit(
+        coord.full_context_groups[0],
+        pool,
+        probe.block_hashes,
+        hit,
+        round_down(probe.get_max_cache_hit_length(), bs),
+        bs,
+    )
+    assert junc == ref_shared
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "preempted_scheduler_order",
+        "aborted",
+        "completed",
+        "waiting_remote_kv",
+    ],
+)
+def test_preemption_victim_order_with_scheduler_release_order(deferred, outcome):
+    """Scheduler._preempt_request frees blocks (immediate or deferred) while
+    status is still RUNNING, setting PREEMPTED afterwards. Preemption must
+    touch the branch-point ancestor so the sibling ranks first for eviction,
+    whereas aborted, completed, and failed remote KV loads leave the shared
+    parent first."""
+    bs = 16
+    mgr = make_radix_kv_cache_manager(
+        _make_hybrid_kv_cache_config(bs, 96, ["full", "mamba"]),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=bs,
+        retention_interval=0,
+    )
+    pool = _pool(mgr)
+    idx = _index(mgr)
+
+    base = list(range(1, 132))
+    r1 = make_request("r1", base, bs, sha256)
+    r1.status = RequestStatus.RUNNING
+    b1, hit1, _ = mgr.get_computed_blocks(r1)
+    assert hit1 == 0
+    assert mgr.allocate_slots(r1, 128, 0, b1) is not None
+    r1.num_computed_tokens = 128
+    mgr.new_step_starts()
+
+    # r2 splits root -> child1 at shared parent@64, creates sibling@128, and
+    # finishes so Tier-2 LRU has parent@64 ahead of sibling@128.
+    r2 = make_request("r2", base[:64] + list(range(2000, 2068)), bs, sha256)
+    assert _run_finished(mgr, r2, [64, 128, len(r2.all_token_ids)]) == 0
+
+    parent = idx._nodes_by_key[r1.block_hashes[3]]
+    child1 = idx._nodes_by_key[r1.block_hashes[7]]
+    sibling = idx._nodes_by_key[r2.block_hashes[7]]
+    assert parent.is_branch_point and parent.children == {child1.key, sibling.key}
+    assert parent.pins == 0 and child1.pins == 1 and sibling.pins == 0
+
+    if outcome == "aborted":
+        r1.status = RequestStatus.FINISHED_ABORTED
+    elif outcome == "completed":
+        r1.status = RequestStatus.FINISHED_STOPPED
+    elif outcome == "waiting_remote_kv":
+        r1.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    if deferred:
+        popped = mgr.pop_blocks_for_free(r1)
+        pool.free_blocks(popped)
+    else:
+        mgr.free(r1)
+
+    if outcome == "preempted_scheduler_order":
+        r1.status = RequestStatus.PREEMPTED
+
+    first_victim = next(iter(idx._policy.victims(idx)))
+    if outcome == "preempted_scheduler_order":
+        assert first_victim is sibling
+        assert not child1.is_turn_tip
+    else:
+        assert first_victim is parent
+        assert child1.is_turn_tip is (outcome == "completed")
+    pool.check_invariants()
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_top_down_lookup_matches_linear_scan_with_partial_hash_hits(seed):
+    """Under fine-grained partial hash hits (`step == 1`), top-down radix
+    lookup matches a brute-force backward scan over `_nodes_by_key` AND the
+    legacy forward FA shared-prefix scan at every step, preserving all tree
+    and pool invariants."""
+    rng = random.Random(seed)
+    hash_bs, full_bs = 16, 64
+    mgr = make_radix_kv_cache_manager(
+        _make_hybrid_kv_cache_config(full_bs, rng.choice([24, 48]), ["full", "mamba"]),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=hash_bs,
+        retention_interval=0,
+        num_hash_lookahead_tokens=1,
+    )
+    pool = _pool(mgr)
+    idx = _index(mgr)
+    coord = mgr.coordinator
+    assert isinstance(coord, RadixHybridKVCacheCoordinator)
+    assert mgr.enable_partial_hash_hits
+
+    def linear_reference(block_hashes, max_len):
+        capped = min(max_len, len(block_hashes) * hash_bs)
+        for pos in range(capped // hash_bs, 0, -1):
+            node = idx._nodes_by_key.get(block_hashes[pos - 1])
+            if node is not None and node.resumable:
+                return node
+        return None
+
+    sessions = [
+        list(range(s * 10000, s * 10000 + rng.randint(40, 220))) for s in range(5)
+    ]
+    running: dict[str, tuple] = {}
+    for step in range(250):
+        pool.check_invariants()
+        if len(running) < 3 and rng.random() < 0.65:
+            s = rng.randrange(len(sessions))
+            toks = sessions[s]
+            if rng.random() < 0.5:
+                toks = toks[: rng.randint(17, len(toks))]
+            toks = toks + [rng.randint(1, 50000) for _ in range(rng.randint(1, 140))]
+            req = make_request(
+                f"r{step}", toks, hash_bs, sha256, num_hash_lookahead_tokens=1
+            )
+            max_hit = req.get_max_cache_hit_length()
+            ref_node = linear_reference(req.block_hashes, max_hit)
+            assert idx.find_checkpoint(req.block_hashes, max_hit, hash_bs) is ref_node
+            ref_hit = 0 if ref_node is None else ref_node.num_tokens
+            end = round_down(min(max_hit, len(req.block_hashes) * hash_bs), hash_bs)
+            ref_shared = extend_full_context_hit(
+                coord.full_context_groups[0],
+                pool,
+                req.block_hashes,
+                ref_hit,
+                end,
+                hash_bs,
+            )
+            if ref_shared > ref_hit and coord._resolve_blocks_at(
+                ref_shared,
+                req.block_hashes,
+                req.num_tokens,
+                [[] for _ in coord.single_type_managers],
+            ):
+                ref_hit = ref_shared
+            ref_junc = ref_shared if ref_shared > ref_hit else 0
+
+            blocks, hit, junc = mgr.get_computed_blocks(req)
+            assert hit == ref_hit and junc == ref_junc
+            req.shared_prefix_boundary = junc
+            chunk = min(req.num_tokens - hit, rng.choice([16, 32, 64, 128]))
+            if mgr.allocate_slots(req, chunk, hit, blocks) is not None:
+                req.status = RequestStatus.RUNNING
+                req.num_computed_tokens = hit + chunk
+                running[req.request_id] = (req, s)
+        for rid, (req, s) in list(running.items()):
+            if req.num_computed_tokens < req.num_tokens:
+                k = min(req.num_tokens - req.num_computed_tokens, rng.choice([16, 64]))
+            else:
+                req.append_output_token_ids(rng.randint(1, 50000))
+                k = 1
+            if mgr.allocate_slots(req, k) is None:
+                mgr.free(req)
+                req.status = RequestStatus.PREEMPTED
+                del running[rid]
+                continue
+            req.num_computed_tokens += k
+            if req.num_output_tokens >= rng.randint(1, 20) or rng.random() < 0.03:
+                aborted = rng.random() < 0.1
+                req.status = (
+                    RequestStatus.FINISHED_ABORTED
+                    if aborted
+                    else RequestStatus.FINISHED_STOPPED
+                )
+                mgr.free(req)
+                del running[rid]
+                if not aborted:
+                    sessions[s] = list(req.all_token_ids)
+        _, cow = mgr.take_kv_cache_block_copies()
+        if cow:
+            pool.free_blocks(cow)
+        mgr.new_step_starts()
+        if not running and rng.random() < 0.01:
+            assert mgr.reset_prefix_cache()
 
 
 def test_radix_lookup_connector_hits_and_sparse_sibling_boundary():
