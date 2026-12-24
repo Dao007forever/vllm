@@ -11,7 +11,9 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashWithGroupId,
     KVCacheBlock,
+    make_block_hash_with_group_id,
     null_head_len,
     partial_hash_hits_enabled,
     trim_null_head,
@@ -264,6 +266,8 @@ class KVCacheCoordinator(ABC):
             self._cache_hit_alignment_tokens = hash_block_size
             for manager in managers:
                 manager.cache_hit_alignment_tokens = hash_block_size
+        if self.snapshot_cache is not None:
+            self.snapshot_cache.set_radix_alignment(self._cache_hit_alignment_tokens)
 
     def get_num_blocks_to_allocate(
         self,
@@ -558,10 +562,20 @@ class KVCacheCoordinator(ABC):
 
     def cache_snapshots(self, request: Request, start: int, end: int) -> None:
         """Index complete boundaries, including delayed host write-backs."""
-        if self.snapshot_cache is not None:
-            step = self._cache_hit_alignment_tokens
-            for pos in range(round_down(start, step) + step, end + 1, step):
-                self._cache_snapshot(request, pos)
+        cache = self.snapshot_cache
+        if cache is None or start >= end:
+            return
+        step = self._cache_hit_alignment_tokens
+        start = round_down(start, step)
+        # Extend a live write boundary and carry the parent across consecutive
+        # inserts so indexing a dense prefix doesn't walk from the root per block.
+        parent = (
+            request.block_hashes[start // self.hash_block_size - 1] if start else None
+        )
+        if parent is not None and parent not in cache.nodes:
+            parent = None
+        for pos in range(start + step, end + 1, step):
+            parent = self._cache_snapshot(request, pos, parent)
 
     def _cache_window(self, request: Request, pos: int) -> None:
         # The last window may include blocks skipped by sparse retention.
@@ -584,8 +598,10 @@ class KVCacheCoordinator(ABC):
         if self.snapshot_cache is not None:
             self._cache_snapshot(request, pos)
 
-    def _cache_snapshot(self, request: Request, pos: int) -> None:
-        """Index the prefix and attach any newly cached optional blocks."""
+    def _cache_snapshot(
+        self, request: Request, pos: int, parent: BlockHash | None = None
+    ) -> BlockHash | None:
+        """Index this boundary and return the nearest live snapshot through it."""
         cache = self.snapshot_cache
         assert cache is not None
         step = self._cache_hit_alignment_tokens
@@ -593,18 +609,30 @@ class KVCacheCoordinator(ABC):
         key = hashes[pos // self.hash_block_size - 1]
         node = cache.nodes.get(key)
         if node is None:
-            parent = cache.find_snapshot(hashes, pos - step, step)
-            node = self._build_snapshot(hashes, pos, parent, request)
-            if node is None:
-                return
-            cache.insert(key, node, request.num_prompt_tokens)
+            if parent is None:
+                parent = cache.find_snapshot(hashes, pos - step, step)
+            built = self._build_snapshot(hashes, pos, parent, request)
+            if built is None:
+                return parent
+            node, preferred_blocks = built
+            cache.insert(
+                key,
+                node,
+                request.num_prompt_tokens,
+                block_hashes=hashes,
+                preferred_blocks=preferred_blocks,
+            )
 
         for _, size, gids in cache.optional_context_groups:
-            start = cache.nodes[node.parent].num_tokens if node.parent else 0
+            ancestor = cache.snapshot_parent(node)
+            start = ancestor.num_tokens if ancestor is not None else 0
             for gid in gids:
                 manager = self.single_type_managers[gid]
                 table = manager.req_to_blocks[request.request_id]
-                cache.add_optional_blocks(node, gid, table[start // size : pos // size])
+                cache.add_optional_blocks(
+                    node, key, gid, table[start // size : pos // size]
+                )
+        return key
 
     def _build_snapshot(
         self,
@@ -612,7 +640,7 @@ class KVCacheCoordinator(ABC):
         pos: int,
         parent: BlockHash | None,
         request: Request | None = None,
-    ) -> SnapshotNode | None:
+    ) -> tuple[SnapshotNode, list[list[KVCacheBlock]]] | None:
         managers = self.single_type_managers
         cache = self.snapshot_cache
         assert cache is not None
@@ -620,6 +648,7 @@ class KVCacheCoordinator(ABC):
         first_block = [0] * len(managers)
         parent_tokens = cache.nodes[parent].num_tokens if parent is not None else 0
 
+        keys_by_group: list[list[BlockHashWithGroupId]] = [[] for _ in managers]
         blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in managers]
         for group in cache.fixed_context_groups:
             size = group.block_size
@@ -630,19 +659,24 @@ class KVCacheCoordinator(ABC):
                 first_block[gid] = first
                 manager = managers[gid]
                 pool = manager.block_pool
+                assert isinstance(pool, SnapshotBlockPool)
                 table = (
                     manager.req_to_blocks.get(request.request_id, ()) if request else ()
                 )
+                keys = keys_by_group[gid]
                 blocks = blocks_by_group[gid]
                 for i in range(start, end):
                     stop = (i + 1) * size
-                    if (
-                        stop <= pos
-                        and i < len(table)
-                        and table[i].block_hash_num_tokens == stop
-                    ):
-                        blocks.append(table[i])
-                        continue
+                    if stop <= pos and i < len(table):
+                        block = table[i]
+                        block_hash = block.block_hash
+                        if (
+                            block.block_hash_num_tokens == stop
+                            and block_hash is not None
+                        ):
+                            keys.append(block_hash)
+                            blocks.append(block)
+                            continue
 
                     # Detached states, retired windows and partial tails may
                     # only be available by hash.
@@ -656,13 +690,15 @@ class KVCacheCoordinator(ABC):
                     ):
                         key = hashes[stop // hash_size - 1]
                         cached = pool.get_cached_block(key, [gid])
-                    # A lookup can only borrow blocks held by existing snapshots.
-                    if not cached or (request is None and not cached[0].cache_ref_cnt):
+                    scoped = make_block_hash_with_group_id(key, gid)
+                    # A lookup can only borrow keys held by existing snapshots.
+                    if not cached or (request is None and not pool.is_key_held(scoped)):
                         return None
+                    keys.append(scoped)
                     blocks.append(cached[0])
-        if not any(blocks_by_group):
+        if not any(keys_by_group):
             return None
-        return SnapshotNode(parent, pos, first_block, blocks_by_group)
+        return SnapshotNode(parent, pos, first_block, keys_by_group), blocks_by_group
 
     def emit_cached_block_events(
         self,
@@ -879,20 +915,36 @@ class KVCacheCoordinator(ABC):
                     num_request_tokens,
                     blocks,
                 )
-        key = cache.find_snapshot(block_hashes, limit, alignment)
+        key, matched = cache.find_snapshot_and_prefix(
+            block_hashes, limit, end, alignment
+        )
         node = cache.nodes[key] if key is not None else None
         indexed = node.num_tokens if node else 0
 
         shared = indexed
         if self._detect_shared_prefix and indexed < end:
             full = self.attention_groups[0]
+            # Only skip forward probes where every required full-context block
+            # is guaranteed present in self.block_pool via an indexed snapshot.
+            full_in_fixed = (
+                full in cache.fixed_context_groups
+                and self.single_type_managers[full.group_ids[0]].block_pool
+                is self.block_pool
+            )
+            probe_start = (
+                max(indexed, round_down(matched, max(alignment, full.block_size)))
+                if full_in_fixed
+                else indexed
+            )
             shared = find_shared_prefix(
-                full, self.block_pool, block_hashes, indexed, end, alignment
+                full, self.block_pool, block_hashes, probe_start, end, alignment
             )
             # A sibling can resume inside a retained window without a new index entry.
             boundary = min(shared, limit)
             if boundary > indexed and self.retention_interval is not None:
-                node = self._build_snapshot(block_hashes, boundary, key) or node
+                built = self._build_snapshot(block_hashes, boundary, key)
+                if built is not None:
+                    node = built[0]
 
         hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
         for _, size, gids in cache.optional_context_groups:
