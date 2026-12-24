@@ -293,6 +293,86 @@ def test_pool_aware_eviction_shared_references_progress_path():
     assert gpu_pool.reset_prefix_cache()
 
 
+def test_preview_matches_pool_aware_eviction_without_mutating_state():
+    """Lazy offload preview follows pool-aware victim order for both pools and
+    leaves live nodes, queues, recency, and cache_ref_cnt untouched."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=4, gpu_blocks=4)
+    key_a = _make_key("a")
+    key_x = _make_key("x")
+    key_b = _make_key("b")
+
+    h1 = _alloc_cached_block(host_pool, key_a, 0, 16)
+    g1 = _alloc_cached_block(gpu_pool, key_a, 1, 16)
+    h3 = _alloc_cached_block(host_pool, key_x, 0, 16)
+    g3 = _alloc_cached_block(gpu_pool, key_x, 1, 16)
+    h2 = _alloc_cached_block(host_pool, key_b, 0, 32)
+    g2 = _alloc_cached_block(gpu_pool, key_b, 1, 32)
+
+    _insert_blocks(cache, key_a, None, 16, [0, 0], [[h1], [g1]], 16)
+    _insert_blocks(cache, key_x, None, 16, [0, 0], [[h3], [g3]], 16)
+    _insert_blocks(cache, key_b, key_a, 32, [0, 1], [[h2], [g2]], 32)
+
+    lru_before = list(cache.lru)
+    held_host_before = set(host_pool._held)
+    held_gpu_before = set(gpu_pool._held)
+
+    host_preview = host_pool.get_offload_candidates(3)
+    assert [b.block_id for b in host_preview] == [h3.block_id, h2.block_id, h1.block_id]
+
+    gpu_preview = gpu_pool.get_offload_candidates(3)
+    assert [b.block_id for b in gpu_preview] == [g1.block_id, g3.block_id, g2.block_id]
+
+    assert list(cache.lru) == lru_before
+    assert set(host_pool._held) == held_host_before
+    assert set(gpu_pool._held) == held_gpu_before
+    assert set(cache.nodes[key_a].children) == {key_b}
+    assert host_pool.free_block_queue.num_free_blocks == 0
+    assert gpu_pool.free_block_queue.num_free_blocks == 0
+
+    (ev1,) = host_pool.get_new_blocks(1)
+    assert ev1 is h3
+    (ev2,) = host_pool.get_new_blocks(1)
+    assert ev2 is h2
+    (ev3,) = host_pool.get_new_blocks(1)
+    assert ev3 is h1
+
+    host_pool.free_blocks([ev1, ev2, ev3])
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_preview_is_bounded_and_handles_multi_child_parent():
+    """Preview handles shared parents cleanly and stops within `limit`."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=6, gpu_blocks=6)
+    key_p = _make_key("p")
+    key_c1 = _make_key("c1")
+    key_c2 = _make_key("c2")
+
+    hp = _alloc_cached_block(host_pool, key_p, 0, 16)
+    gp = _alloc_cached_block(gpu_pool, key_p, 1, 16)
+    hc1 = _alloc_cached_block(host_pool, key_c1, 0, 32)
+    gc1 = _alloc_cached_block(gpu_pool, key_c1, 1, 32)
+    hc2 = _alloc_cached_block(host_pool, key_c2, 0, 32)
+    gc2 = _alloc_cached_block(gpu_pool, key_c2, 1, 32)
+
+    _insert_blocks(cache, key_p, None, 16, [0, 0], [[hp], [gp]], 16)
+    _insert_blocks(cache, key_c1, key_p, 32, [0, 1], [[hc1], [gc1]], 32)
+    _insert_blocks(cache, key_c2, key_p, 32, [0, 1], [[hc2], [gc2]], 32)
+
+    assert len(list(cache.preview_evictions(2, pool=host_pool))) <= 2
+
+    host_drain = _drain_free_queue(host_pool)
+    candidates = host_pool.get_offload_candidates(3)
+    assert [b.block_id for b in candidates] == [hc1.block_id, hc2.block_id, hp.block_id]
+    assert cache.nodes[key_p].children == {key_c1, key_c2}
+    assert hp.block_id in host_pool._held
+
+    host_pool.free_blocks(host_drain)
+    cache.clear()
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
 def test_finish_request_walks_past_intermediate_chunks_and_preserves_branches():
     """Chunked prefill and decode snapshots between turns must not stop
     finish_request from deprioritizing the turn 2 prompts back or non-branch
