@@ -5,6 +5,7 @@
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Executor, Future
 from contextlib import ExitStack
+from dataclasses import dataclass
 from typing import Protocol
 
 from vllm.utils.math_utils import round_down, round_up
@@ -20,6 +21,15 @@ from vllm.v1.request import Request
 # group-scoped prefix hashes cross the store interface.
 _Keys = dict[tuple[int, int], BlockHashWithGroupId]
 _Sources = dict[BlockHashWithGroupId, KVCacheBlock | int | None]
+
+
+@dataclass
+class SnapshotLoadPlan:
+    """A verified boundary and the slots that must be populated after allocation."""
+
+    end: int
+    remote: dict[tuple[int, int], BlockHashWithGroupId]
+    local: dict[tuple[int, int], BlockHashWithGroupId]
 
 
 class SnapshotStore(Protocol):
@@ -102,18 +112,60 @@ class SnapshotStorePlanner:
                 )
         return keys
 
+    def _limit(self, request: Request, bound: int | None = None) -> int:
+        return round_down(
+            min(
+                request.get_max_cache_hit_length(bound),
+                len(request.block_hashes) * self.cache.hash_block_size,
+            ),
+            self.cache.step_tokens,
+        )
+
+    def lookup_keys(self, request: Request) -> tuple[BlockHashWithGroupId, ...]:
+        """Launchable at arrival, before the scheduler knows the local hit."""
+        if request.skip_reading_external_kv:
+            return ()
+        return tuple(self._keys(request, 0, self._limit(request)).values())
+
+    def plan_async_load(
+        self,
+        request: Request,
+        local: int,
+        available: Collection[BlockHashWithGroupId],
+    ) -> SnapshotLoadPlan | None:
+        """Reconcile a completed probe with the current local hit.
+
+        The V1 connector allocates a contiguous suffix. Already-local blocks
+        inside that suffix require local copies into the assigned slots.
+        """
+        if request.skip_reading_external_kv or not available:
+            return None
+        limit = self._limit(request)
+        if local >= limit:
+            return None
+        keys = self._keys(request, local, limit)
+        sources = self._sources(keys, [], available=available)
+        hit = self._longest_hit(request, local, limit, keys, sources)
+        if hit <= local:
+            return None
+        plan = SnapshotLoadPlan(hit, {}, {})
+        for gid, group in self.groups.items():
+            size = group.block_size
+            first, end = group.get_required_context_block_range(hit, request.num_tokens)
+            for i in range(max(first, local // size), end):
+                key = keys[gid, min((i + 1) * size, hit)]
+                source = sources[key]
+                assert source is not None
+                destination = plan.remote if isinstance(source, int) else plan.local
+                destination[gid, i] = key
+        return plan if plan.remote else None
+
     def prefetch(self, request: Request, max_cache_hit_length: int) -> None:
         """Stage a verified extension in the local pools before admission."""
         if not self.stores or request.skip_reading_external_kv:
             return
         cache = self.cache
-        limit = round_down(
-            min(
-                max_cache_hit_length,
-                len(request.block_hashes) * cache.hash_block_size,
-            ),
-            cache.step_tokens,
-        )
+        limit = self._limit(request, max_cache_hit_length)
         if not limit:
             return
         # Parallel queries can start before the radix walk, at the cost of
@@ -153,6 +205,8 @@ class SnapshotStorePlanner:
         self,
         keys: _Keys,
         futures: list[Future[Collection[BlockHashWithGroupId]]],
+        *,
+        available: Collection[BlockHashWithGroupId] | None = None,
     ) -> _Sources:
         """Prefer materialized local copies, then stores in configured order."""
         sources: _Sources = {}
@@ -186,6 +240,13 @@ class SnapshotStorePlanner:
                     keys[address] = full
 
         use_complete_blocks()
+        if available is not None:
+            for key in missing:
+                if key in available:
+                    sources[key] = 0
+            use_complete_blocks()
+            return sources
+
         for n, store in enumerate(self.stores):
             if aliases:
                 needed = set(keys.values())
