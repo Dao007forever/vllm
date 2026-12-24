@@ -92,6 +92,11 @@ def _alloc_cached_block(
     return blk
 
 
+def _drain_free_queue(pool: SnapshotBlockPool) -> list[KVCacheBlock]:
+    n = pool.free_block_queue.num_free_blocks
+    return pool.get_new_blocks(n) if n else []
+
+
 def _insert_blocks(
     cache: SnapshotCache,
     prefix_hash: BlockHash,
@@ -125,6 +130,167 @@ def _insert_blocks(
         num_prompt_tokens,
         block_hashes=block_hashes,
     )
+
+
+def test_pool_aware_eviction_identical_block_ids_across_pools():
+    """Block IDs are pool-local: host block 1 and GPU block 1 are distinct."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=4, gpu_blocks=4)
+    key_a = _make_key("a")
+    key_x = _make_key("x")
+    key_b = _make_key("b")
+
+    h1 = _alloc_cached_block(host_pool, key_a, 0, 16)
+    g1 = _alloc_cached_block(gpu_pool, key_a, 1, 16)
+    # Confirm identical numeric IDs in different pools.
+    assert h1.block_id == g1.block_id == 1
+
+    h3 = _alloc_cached_block(host_pool, key_x, 0, 16)
+    g3 = _alloc_cached_block(gpu_pool, key_x, 1, 16)
+    h2 = _alloc_cached_block(host_pool, key_b, 0, 32)
+    g2 = _alloc_cached_block(gpu_pool, key_b, 1, 32)
+
+    _insert_blocks(cache, key_a, None, 16, [0, 0], [[h1], [g1]], 16)
+    _insert_blocks(cache, key_x, None, 16, [0, 0], [[h3], [g3]], 16)
+    _insert_blocks(cache, key_b, key_a, 32, [0, 1], [[h2], [g2]], 32)
+
+    assert host_pool.free_block_queue.num_free_blocks == 0
+    assert gpu_pool.free_block_queue.num_free_blocks == 0
+
+    # Host allocation skips A (B still needs H1) and evicts X (frees H3 and G3).
+    (taken_host,) = host_pool.get_new_blocks(1)
+    assert taken_host is h3
+    assert set(cache.nodes) == {key_a, key_b}
+    assert list(cache.lru) == [key_a, key_b]
+    assert host_pool.free_block_queue.num_free_blocks == 0
+    assert gpu_pool.free_block_queue.num_free_blocks == 1
+    assert g3.prev_free_block is not None
+
+    # Full drain of host pool: B is evicted to free H2, then A (now leaf) frees H1.
+    taken_more = host_pool.get_new_blocks(2)
+    assert set(b.block_id for b in taken_more) == {h1.block_id, h2.block_id}
+    assert not cache.nodes
+    assert host_pool.get_num_free_blocks() == 0
+    assert gpu_pool.free_block_queue.num_free_blocks == 3
+
+    host_pool.free_blocks([taken_host, *taken_more])
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_pool_aware_eviction_active_reader_and_delayed_host_write():
+    """Active host reader (delayed write) keeps A off host eviction even when
+    its GPU block is idle, without disturbing A's LRU position."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=4, gpu_blocks=4)
+    key_a = _make_key("a")
+    key_x = _make_key("x")
+
+    # A has an active host write (ref_cnt=1) and an idle GPU block (ref_cnt=0).
+    h_a = _alloc_cached_block(host_pool, key_a, 0, 16, release_reader=False)
+    g_a = _alloc_cached_block(gpu_pool, key_a, 1, 16, release_reader=True)
+    h_x = _alloc_cached_block(host_pool, key_x, 0, 16, release_reader=True)
+    g_x = _alloc_cached_block(gpu_pool, key_x, 1, 16, release_reader=True)
+
+    _insert_blocks(cache, key_a, None, 16, [0, 0], [[h_a], [g_a]], 16)
+    _insert_blocks(cache, key_x, None, 16, [0, 0], [[h_x], [g_x]], 16)
+    drain = _drain_free_queue(host_pool)
+
+    # Host allocation skips A (active host reader) and evicts X.
+    (got,) = host_pool.get_new_blocks(1)
+    assert got is h_x
+    assert list(cache.lru) == [key_a]
+    assert h_a.ref_cnt == 1 and h_a.block_hash is not None
+    assert host_pool.is_key_held(h_a.block_hash)
+
+    # Once the delayed write finishes, GPU pressure can reclaim A cleanly.
+    host_pool.free_blocks([h_a])
+    gpu_drain = _drain_free_queue(gpu_pool)
+    (got_gpu,) = gpu_pool.get_new_blocks(1)
+    assert got_gpu is g_a
+    assert not cache.nodes
+
+    host_pool.free_blocks([*drain, got])
+    gpu_pool.free_blocks([*gpu_drain, got_gpu])
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_pool_aware_eviction_multiple_children_min_first_block():
+    """With multiple children, only blocks before the earliest child's
+    `first_block` are released on parent eviction."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=6, gpu_blocks=6)
+    key_p = _make_key("p")
+    key_c1 = _make_key("c1")
+    key_c2 = _make_key("c2")
+    key_x = _make_key("x")
+
+    hp0 = _alloc_cached_block(host_pool, _make_key("p0"), 0, 16)
+    hp1 = _alloc_cached_block(host_pool, key_p, 0, 32)
+    gp = _alloc_cached_block(gpu_pool, key_p, 1, 32)
+
+    # C1 inherits from first_block=1 (needs hp1, not hp0); C2 needs hp0 and hp1.
+    hc1 = _alloc_cached_block(host_pool, key_c1, 0, 48)
+    gc1 = _alloc_cached_block(gpu_pool, key_c1, 1, 48)
+    hc2 = _alloc_cached_block(host_pool, key_c2, 0, 48)
+    gc2 = _alloc_cached_block(gpu_pool, key_c2, 1, 48)
+    hx = _alloc_cached_block(host_pool, key_x, 0, 16)
+    gx = _alloc_cached_block(gpu_pool, key_x, 1, 16)
+
+    _insert_blocks(
+        cache,
+        key_p,
+        None,
+        32,
+        [0, 1],
+        [[hp0, hp1], [gp]],
+        32,
+        block_hashes=[_make_key("p0"), key_p],
+    )
+    _insert_blocks(cache, key_x, None, 16, [0, 0], [[hx], [gx]], 16)
+    _insert_blocks(cache, key_c1, key_p, 48, [1, 2], [[hc1], [gc1]], 48)
+    _insert_blocks(cache, key_c2, key_p, 48, [0, 2], [[hc2], [gc2]], 48)
+
+    assert host_pool.free_block_queue.num_free_blocks == 0
+    # P has 2 children and C2 inherits hp0..hp1, so host pressure evicts X.
+    (got,) = host_pool.get_new_blocks(1)
+    assert got is hx
+    assert {key_p, key_c1, key_c2} == set(cache.nodes)
+
+    host_pool.free_blocks([got])
+    cache.clear()
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_pool_aware_eviction_shared_references_progress_path():
+    """When two snapshots share the only idle block in the requesting pool
+    (`cache_ref_cnt == 2`), eviction falls back to the progress path and frees
+    the block on the second eviction."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=3, gpu_blocks=4)
+    key_s1 = _make_key("s1")
+    key_s2 = _make_key("s2")
+
+    h_shared = _alloc_cached_block(host_pool, _make_key("shared"), 0, 16)
+    g1 = _alloc_cached_block(gpu_pool, key_s1, 1, 16)
+    g2 = _alloc_cached_block(gpu_pool, key_s2, 1, 16)
+
+    # Both S1 and S2 own h_shared's logical key (2 snapshot owners).
+    _insert_blocks(cache, key_s1, None, 16, [0, 0], [[h_shared], [g1]], 16)
+    _insert_blocks(cache, key_s2, None, 16, [0, 0], [[h_shared], [g2]], 16)
+    assert h_shared.block_hash is not None
+    owners = host_pool.logical_blocks[h_shared.block_hash].owners
+    assert isinstance(owners, set) and len(owners) == 2
+    assert h_shared.block_id in host_pool._held
+    drain = _drain_free_queue(host_pool)
+
+    # Requesting 1 host block must evict S1 (drops cache_ref_cnt to 1) then S2.
+    (got,) = host_pool.get_new_blocks(1)
+    assert got is h_shared
+    assert not cache.nodes
+    assert gpu_pool.free_block_queue.num_free_blocks == 3
+
+    host_pool.free_blocks([*drain, got])
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
 
 
 def test_finish_request_walks_past_intermediate_chunks_and_preserves_branches():
