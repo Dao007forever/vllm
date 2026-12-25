@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import islice
 from typing import TYPE_CHECKING, cast
 
 from vllm.utils.math_utils import cdiv, round_down
@@ -21,10 +20,30 @@ if TYPE_CHECKING:
     from vllm.v1.core.snapshot_block_pool import LogicalBlock, SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
+# Bound how many non-reclaimable candidates `evict` skips before falling back
+# to a progress victim in the requesting pool.
+_MAX_EVICT_LOOKAHEAD = 32
+# Cap per-group block checks on long full-context prefixes.
+_MAX_PREFIX_BLOCK_SCAN = 16
+# How far to look down a chain of overlapping windows before choosing a victim.
+_MAX_WINDOW_COALESCE_HOPS = 8
 # Limit key moves, list shifts and edge concatenation per unary collapse.
 _MAX_COLLAPSE_ITEMS = 64
 # Bound ancestor hops in finish_request when skipping intermediate chunks.
 _MAX_TURN_WALK_HOPS = 64
+
+
+def _sample_blocks(
+    blocks: Sequence[LogicalBlock],
+) -> Iterator[LogicalBlock]:
+    """Yield blocks tail-first, bounding full scans on long prefixes."""
+    n = len(blocks)
+    if n <= _MAX_PREFIX_BLOCK_SCAN:
+        yield from reversed(blocks)
+        return
+    half = _MAX_PREFIX_BLOCK_SCAN // 2
+    yield from reversed(blocks[-half:])
+    yield from reversed(blocks[:half])
 
 
 @dataclass(slots=True)
@@ -388,28 +407,123 @@ class SnapshotCache:
         partial = node.is_snapshot and node.num_tokens % self.block_sizes[gid] != 0
         return max(0, len(node.blocks[gid]) - int(partial))
 
+    def _unblocks_window(
+        self,
+        node: SnapshotNode,
+        owners: set[BlockHash],
+        count: int,
+        remaining: Mapping[BlockHash, int] | None,
+    ) -> bool:
+        """Evict older overlapping windows before sacrificing a resumable tip."""
+        if count > _MAX_WINDOW_COALESCE_HOPS + 1:
+            return False
+        for _ in range(count - 1):
+            if len(node.edges) != 1:
+                return False
+            node = next(iter(node.edges.values()))
+            if node.key not in owners:
+                return False
+        return bool(
+            node.edges
+            if remaining is None
+            else remaining.get(node.key, len(node.edges))
+        )
+
+    def _reclaim_tier_in_pool(
+        self,
+        snap_key: BlockHash,
+        node: SnapshotNode,
+        pool: SnapshotBlockPool,
+        *,
+        remaining: Mapping[BlockHash, int] | None = None,
+        released: Mapping[LogicalBlock, int] | None = None,
+        dead_blocks_seen: set[LogicalBlock] | None = None,
+    ) -> int:
+        """Prefer reclaiming a block, then dropping a shared or retained key."""
+        pool_ref = pool._weak_self
+        has_children = (
+            bool(node.edges)
+            if remaining is None
+            else bool(remaining.get(snap_key, len(node.edges)))
+        )
+        tier = 0
+        dying_blocks: set[LogicalBlock] = set()
+        candidate_blocks: dict[int, KVCacheBlock] = {}
+
+        for gid, blocks in enumerate(node.blocks):
+            if not blocks or self.block_pools[gid]._weak_self is not pool_ref:
+                continue
+            keep = self._retained_count(node, gid) if has_children else 0
+            for logical in _sample_blocks(blocks):
+                blk = logical.holder
+                if blk.pool is not pool_ref or blk.ref_cnt or blk.block_hash is None:
+                    continue
+                if keep and (keep == len(blocks) or logical is not blocks[-1]):
+                    tier = max(tier, 1)
+                    continue
+                owners = logical.owners
+                if isinstance(owners, set):
+                    count = len(owners) - (released.get(logical, 0) if released else 0)
+                    if count > 1:
+                        if (
+                            has_children
+                            and gid not in self._full_context_gids
+                            and self._unblocks_window(node, owners, count, remaining)
+                        ):
+                            return 3
+                        tier = 2
+                        continue
+                dying_blocks.add(logical)
+                candidate_blocks[blk.block_id] = blk
+
+        for blk in candidate_blocks.values():
+            if all(
+                logical in dying_blocks
+                or (dead_blocks_seen is not None and logical in dead_blocks_seen)
+                for logical in pool.live_blocks_on(blk)
+            ):
+                return 3
+            tier = 2
+        return tier
+
+    def _select_victim(
+        self,
+        pool: SnapshotBlockPool,
+        candidates: Iterator[BlockHash],
+        *,
+        remaining: Mapping[BlockHash, int] | None = None,
+        released: Mapping[LogicalBlock, int] | None = None,
+        dead_blocks_seen: set[LogicalBlock] | None = None,
+    ) -> BlockHash | None:
+        fallback_tier = 0
+        fallback_key: BlockHash | None = None
+        first_overall: BlockHash | None = None
+        for skipped, key in enumerate(candidates, start=1):
+            if first_overall is None:
+                first_overall = key
+            tier = self._reclaim_tier_in_pool(
+                key,
+                self.nodes[key],
+                pool,
+                remaining=remaining,
+                released=released,
+                dead_blocks_seen=dead_blocks_seen,
+            )
+            if tier == 3:
+                return key
+            if tier > fallback_tier:
+                fallback_tier = tier
+                fallback_key = key
+            if skipped >= _MAX_EVICT_LOOKAHEAD and fallback_key is not None:
+                break
+        return fallback_key if fallback_key is not None else first_overall
+
     def evict(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
         """Evict snapshots until the requesting pool can satisfy the allocation."""
-        # Give shared prefixes and snapshots without idle keys in this pool
-        # one trip to the back of the queue before draining in LRU order.
-        remaining = len(self._evict_first) + len(self.lru)
         while pool.free_block_queue.num_free_blocks < num_blocks:
-            queue = self._evict_first or self.lru
-            key, _ = queue.popitem(last=False)
-            node = self.nodes[key]
-            if remaining > 0 and (
-                (queue is self.lru and node.is_branch)
-                or not any(
-                    not logical.holder.ref_cnt
-                    for gid, blocks in enumerate(node.blocks)
-                    if self.block_pools[gid]._weak_self is pool._weak_self
-                    for logical in blocks
-                )
-            ):
-                self.lru[key] = None
-            else:
-                self._evict(key)
-            remaining -= 1
+            key = self._select_victim(pool, self._iter_candidates())
+            assert key is not None
+            self._evict(key)
 
     def touch(self, key: BlockHash) -> None:
         """Refresh only the matched snapshot."""
@@ -614,7 +728,9 @@ class SnapshotCache:
         )
         copies[node.key] = replace(node, blocks=[])
 
-    def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
+    def preview_evictions(
+        self, limit: int, pool: SnapshotBlockPool | None = None
+    ) -> Iterator[KVCacheBlock]:
         """Preview distinct lazy offload candidates without changing ownership."""
         evicted: set[BlockHash] = set()
         remaining: dict[BlockHash, int] = {}
@@ -622,7 +738,21 @@ class SnapshotCache:
         released: dict[LogicalBlock, int] = {}
         dead: set[LogicalBlock] = set()
         yielded = 0
-        for key in islice(self._iter_candidates(), limit):
+        for _ in range(limit):
+            candidates = (k for k in self._iter_candidates() if k not in evicted)
+            key = (
+                next(candidates, None)
+                if pool is None
+                else self._select_victim(
+                    pool,
+                    candidates,
+                    remaining=remaining,
+                    released=released,
+                    dead_blocks_seen=dead,
+                )
+            )
+            if key is None:
+                return
             node = copies.get(key, self.nodes[key])
             for gid, logical in self._preview_releases(
                 node, evicted, remaining, copies

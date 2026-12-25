@@ -343,7 +343,7 @@ class SnapshotBlockPool(BlockPool):
 
         assert self.snapshot_cache is not None
         limit = 8 * target - len(candidates)
-        preview = self.snapshot_cache.preview_evictions(limit)
+        preview = self.snapshot_cache.preview_evictions(limit, pool=self)
         seen = {b.block_id for b in candidates}
         for block in islice(preview, limit):
             if (
