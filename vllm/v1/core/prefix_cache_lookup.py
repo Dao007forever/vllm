@@ -5,23 +5,36 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import Protocol, TypeVar
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
-if TYPE_CHECKING:
-    from vllm.v1.core.block_pool import BlockPool
+_Block = TypeVar("_Block")
+
+
+class CachedBlockLookup(Protocol[_Block]):
+    """Physical block pools and request-local views share the same searches."""
+
+    @property
+    def hash_block_size(self) -> int: ...
+
+    @property
+    def null_block(self) -> _Block: ...
+
+    def get_cached_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+    ) -> list[_Block] | None: ...
 
 
 def _find_partial_block(
     group: PrefixLookupGroup,
-    pool: BlockPool,
+    pool: CachedBlockLookup[_Block],
     block_hashes: Sequence[BlockHash],
     start: int,
     end: int,
-) -> tuple[int, list[KVCacheBlock]]:
+) -> tuple[int, list[_Block]]:
     """Check only the first incomplete block. Partial hashes can have gaps."""
     _, size, group_ids = group
     hash_size = pool.hash_block_size
@@ -35,7 +48,7 @@ def _find_partial_block(
 
 def find_shared_prefix(
     group: PrefixLookupGroup,
-    pool: BlockPool,
+    pool: CachedBlockLookup[_Block],
     block_hashes: Sequence[BlockHash],
     start: int,
     end: int,
@@ -57,32 +70,33 @@ def find_shared_prefix(
 
 def extend_full_context_hit(
     group: PrefixLookupGroup,
-    pool: BlockPool,
+    pool: CachedBlockLookup[_Block],
     block_hashes: Sequence[BlockHash],
     start: int,
     end: int,
     alignment: int,
-    blocks_by_group: Sequence[list[KVCacheBlock]],
+    blocks_by_group: Sequence[list[_Block]] | None,
 ) -> int:
-    """Extend the full-context blocks in place and return the aligned hit."""
+    """Return the aligned hit, optionally extending the block tables in place."""
     _, size, group_ids = group
     hash_size = pool.hash_block_size
     stride = size // hash_size
     num_hashes = min(end // hash_size, len(block_hashes))
     matched = start // size * stride
-    matches: list[KVCacheBlock] = []
+    matches: list[_Block] = []
     for i in range(matched + stride, num_hashes + 1, stride):
         blocks = pool.get_cached_block(block_hashes[i - 1], group_ids)
         if not blocks:
             break
-        matches.extend(blocks)
+        if blocks_by_group is not None:
+            matches.extend(blocks)
         matched = i
     hit = max(start, round_down(matched * hash_size, alignment))
     if alignment < size:
         hit, tail = _find_partial_block(group, pool, block_hashes, hit, end)
         matches.extend(tail)
 
-    if hit > start:
+    if blocks_by_group is not None and hit > start:
         # Replace any partial tail and keep only blocks through the aligned hit.
         first = start // size
         width = len(group_ids)
@@ -94,15 +108,15 @@ def extend_full_context_hit(
 
 def lookup_limited_context(
     group: PrefixLookupGroup,
-    pool: BlockPool,
+    pool: CachedBlockLookup[_Block],
     block_hashes: Sequence[BlockHash],
     start: int,
     end: int,
     alignment: int,
     num_request_tokens: int,
-    blocks_by_group: list[list[KVCacheBlock]],
+    blocks_by_group: list[list[_Block]] | None,
 ) -> int:
-    """Extend a verified prefix of `start` tokens through a cached window."""
+    """Seek a cached window above `start`, optionally filling the block tables."""
     config, size, group_ids = group
     hash_size = pool.hash_block_size
     if not config.manager_cls.supports_fine_grained_hash_lookup:
@@ -122,6 +136,8 @@ def lookup_limited_context(
             if not blocks:
                 hit -= alignment
                 continue
+            if blocks_by_group is None:
+                return hit
             index = (hit - 1) // size
             for gid, block in zip(group_ids, blocks):
                 blocks_by_group[gid] = [pool.null_block] * index
@@ -142,6 +158,8 @@ def lookup_limited_context(
                 # Every shorter window containing this block also misses.
                 hit = round_down(i * size, alignment)
                 break
+            if blocks_by_group is None:
+                continue
             for gid, block in zip(group_ids, blocks):
                 group_blocks = blocks_by_group[gid]
                 if i >= len(group_blocks):
@@ -154,6 +172,8 @@ def lookup_limited_context(
     # Keep block indices aligned with the request. For example, a 16-token
     # hit with 4-token blocks and an 8-token window starts with two nulls.
     hit = max(start, hit)
+    if blocks_by_group is None:
+        return hit
     count = cdiv(hit, size)
     for gid in group_ids:
         blocks = blocks_by_group[gid]

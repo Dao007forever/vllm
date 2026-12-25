@@ -5,20 +5,28 @@
 from __future__ import annotations
 
 import weakref
+from concurrent.futures import Future
 from dataclasses import dataclass
 
 import pytest
 
-from tests.v1.core.test_prefix_caching import make_request
+from tests.v1.core.test_prefix_caching import (
+    _make_hybrid_kv_cache_config,
+    make_hisparse_kv_cache_config,
+    make_kv_cache_manager,
+    make_request,
+)
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashWithGroupId,
     KVCacheBlock,
     init_none_hash,
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
 from vllm.v1.core.snapshot_cache import SnapshotCache, SnapshotNode
+from vllm.v1.core.tiered_snapshot import SnapshotStorePlanner
 from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 
@@ -884,3 +892,259 @@ def test_rejected_reset_preserves_logical_ownership():
     assert not cache.nodes and not host.logical_blocks and not gpu.logical_blocks
     assert logical.owners is None
     assert state.prev_free_block is not None
+
+
+class _Store:
+    """A remote service that can lose keys between probe and read."""
+
+    def __init__(self, *keys: BlockHashWithGroupId, fail: bool = False):
+        self.keys = set(keys)
+        self.fail = fail
+        self.queries = []
+        self.loads = {}
+
+    def lookup(self, keys):
+        self.queries.append(set(keys))
+        result = Future()
+        result.set_result(self.keys.intersection(keys))
+        return result
+
+    def get(self, destinations):
+        assert self.keys.issuperset(destinations)
+        self.loads.update(destinations)
+        result = Future()
+        result.set_result(not self.fail)
+        return result
+
+    def put(self, sources):
+        raise AssertionError("Lookup must never write back to a store")
+
+
+def _tiered_request(groups=("full", "mamba"), *, size=16, count=32):
+    init_none_hash(sha256)
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(size, count, list(groups)),
+        max_model_len=512,
+        hash_block_size=16,
+        enable_snapshot_cache=True,
+    )
+    req = make_request("lookup", list(range(129)), 16, sha256)
+
+    def key(gid, end):
+        return make_block_hash_with_group_id(req.block_hashes[end // 16 - 1], gid)
+
+    return manager, req, key
+
+
+def _seed_local(manager, req, full_end, checkpoint):
+    pool = manager.block_pool
+    full = pool.get_new_blocks(full_end // 16)
+    pool.cache_full_blocks(req, full, 0, len(full), 16, 0, materialized=True)
+    state = pool.get_new_blocks(1)
+    i = checkpoint // 16 - 1
+    pool.cache_full_blocks(
+        req, [pool.null_block] * i + state, i, i + 1, 16, 1, materialized=True
+    )
+    manager.cache_snapshots(req, checkpoint - 16, checkpoint)
+    pool.free_blocks(full + state)
+    return full
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_tiered_store_hole_inside_local_hit(parallel):
+    manager, req, key = _tiered_request()
+    full = _seed_local(manager, req, 64, 64)
+    assert manager.get_computed_blocks(req)[1] == 64
+    suffix = {key(0, p) for p in range(80, 129, 16)}
+    cpu = _Store(key(0, 16), *suffix)
+    remote = _Store(*suffix, key(1, 128))
+    manager.snapshot_store_planner = SnapshotStorePlanner(
+        manager.coordinator, [cpu, remote], parallel=parallel
+    )
+    blocks, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 128
+    assert (key(0, 16) in cpu.queries[0]) == parallel
+    assert (key(0, 80) in remote.queries[0]) == parallel
+    assert cpu.loads.keys() == suffix
+    assert remote.loads == {key(1, 128): blocks.blocks[1][-1].block_id}
+    assert blocks.blocks[0][:4] == full
+    for i in range(4, 8):
+        assert cpu.loads[key(0, 16 * (i + 1))] == blocks.blocks[0][i].block_id
+    assert all(b.is_null for b in blocks.blocks[1][:-1])
+    manager.snapshot_store_planner = None
+    assert manager.get_computed_blocks(req)[1] == hit
+    assert manager.allocate_slots(req, 1, hit, blocks) is not None
+    manager.free(req)
+
+
+def test_tiered_only_load_missing_checkpoint():
+    manager, req, key = _tiered_request()
+    full = _seed_local(manager, req, 128, 64)
+    assert manager.get_computed_blocks(req)[1] == 64
+    store = _Store(key(1, 128))
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    blocks, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 128
+    assert store.queries == [{key(1, p) for p in range(80, 129, 16)}]
+    assert blocks.blocks[0] == full
+    assert store.loads == {key(1, 128): blocks.blocks[1][-1].block_id}
+    manager.block_pool.evict_blocks(set(store.loads.values()))
+    store.keys.clear()
+    assert manager.get_computed_blocks(req)[1] == 64
+
+
+def test_tiered_window_and_sparse_state_intersect_at_same_boundary():
+    manager, req, key = _tiered_request(("full", "sliding_window", "mamba"))
+    full = {key(0, p) for p in range(16, 129, 16)}
+    window = {key(1, 80), key(1, 96), key(1, 128)}
+    store = _Store(*full, *window, key(2, 96), key(2, 128))
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    blocks, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 96
+    assert store.loads.keys() == {key(0, p) for p in range(16, 97, 16)} | {
+        key(1, 80),
+        key(1, 96),
+        key(2, 96),
+    }
+    assert [b.is_null for b in blocks.blocks[1]] == [True] * 4 + [False] * 2
+
+
+def test_tiered_full_attention_gap_blocks_later_checkpoints():
+    manager, req, key = _tiered_request()
+    store = _Store(
+        *(key(0, p) for p in range(16, 129, 16) if p != 80), key(1, 32), key(1, 128)
+    )
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    _, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 32
+    assert store.loads.keys() == {key(0, 16), key(0, 32), key(1, 32)}
+
+
+@pytest.mark.parametrize("count", [8, 32])
+def test_tiered_failed_get_restarts_only_the_affected_request(count):
+    manager, req, key = _tiered_request(count=count)
+    _seed_local(manager, req, 64, 64)
+    pool = manager.block_pool
+    before = pool.get_num_free_blocks()
+    kv = _Store(*(key(0, p) for p in range(80, 129, 16)))
+    stale = _Store(key(1, 128), fail=True)
+    manager.snapshot_store_planner = SnapshotStorePlanner(
+        manager.coordinator, [kv, stale]
+    )
+    # No space to start the import preserves the local hit. A failed get
+    # invalidates the entire attempt, including the otherwise valid prefix.
+    expected = 0 if count == 32 else 64
+    assert manager.get_computed_blocks(req)[1] == expected
+    assert bool(stale.loads) == (count == 32)
+    assert pool.get_num_free_blocks() == before
+    for k in kv.keys | stale.keys:
+        assert pool.cached_block_hash_to_block.get_one_block(k) is None
+    assert manager.get_computed_blocks(req)[1] == expected
+    manager.snapshot_store_planner = None
+    probe = make_request("probe", list(range(129)), 16, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 64
+
+
+def test_tiered_partial_state():
+    manager, req, key = _tiered_request(size=32)
+    store = _Store(key(0, 32), key(0, 64), key(0, 80), key(1, 80))
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    blocks, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 80
+    assert store.loads.keys() == store.keys
+    assert not manager.coordinator.has_unmaterialized_hit(blocks.blocks, hit)
+
+
+def test_tiered_skip_external_reads():
+    manager, _, key = _tiered_request()
+    req = make_request("skip", list(range(129)), 16, sha256, prompt_logprobs=1)
+    store = _Store(key(0, 16), key(1, 16))
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    assert manager.get_computed_blocks(req)[1] == 0
+    assert not store.queries
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_tiered_full_block_covers_partial_attention_hit(local):
+    manager, req, key = _tiered_request(size=32)
+    pool = manager.block_pool
+    if local:
+        pages = pool.get_new_blocks(3)
+        pool.cache_full_blocks(req, pages, 0, 3, 32, 0, materialized=True)
+        pool.free_blocks(pages)
+    store = _Store(key(0, 32), key(0, 64), key(0, 96), key(1, 80))
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    blocks, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 80
+    if local:
+        assert blocks.blocks[0] == pages
+        assert store.loads.keys() == {key(1, 80)}
+        assert key(0, 80) not in store.queries[0]
+    else:
+        assert store.loads.keys() == store.keys
+
+
+def test_tiered_same_block_id_in_host_and_device_pools():
+    init_none_hash(sha256)
+    config = make_hisparse_kv_cache_config(32, 16)
+    mamba = _make_hybrid_kv_cache_config(16, 32, ["mamba"])
+    config.kv_cache_groups.insert(0, mamba.kv_cache_groups[0])
+    manager = make_kv_cache_manager(config, max_model_len=128, hash_block_size=16)
+    req = make_request("pools", list(range(33)), 16, sha256)
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+    keys = [
+        make_block_hash_with_group_id(h, gid)
+        for gid in cache.block_sizes
+        for h in req.block_hashes
+    ]
+    store = _Store(*keys)
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    blocks, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 32
+    state = blocks.blocks[0][-1]
+    host = blocks.blocks[1][0]
+    assert state.pool is not host.pool and state.block_id == host.block_id
+    assert all(
+        b.pool is cache.block_pools[gid]._weak_self
+        for gid in cache.block_sizes
+        for b in blocks.blocks[gid]
+        if not b.is_null
+    )
+    assert manager.reset_prefix_cache()
+
+
+def test_tiered_draft_window_can_be_refilled_by_remaining_prompt():
+    manager, req, key = _tiered_request(("full", "dflash", "mamba"))
+    store = _Store(*(key(0, p) for p in range(16, 129, 16)), key(2, 64), key(2, 128))
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    assert manager.get_computed_blocks(req)[1] == 64
+    store.keys.update(key(1, p) for p in (96, 112, 128))
+    assert manager.get_computed_blocks(req)[1] == 128
+
+
+def test_tiered_final_block_still_leaves_last_token_for_sampling():
+    manager, _, _ = _tiered_request(size=32)
+    req = make_request("sample", list(range(96)), 16, sha256)
+    store = _Store(
+        *(make_block_hash_with_group_id(req.block_hashes[i], 0) for i in (1, 3, 5)),
+        make_block_hash_with_group_id(req.block_hashes[4], 1),
+    )
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    blocks, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 80
+    assert blocks.blocks[0][-1].block_hash_num_tokens == 96
+    assert blocks.blocks[1][-1].block_hash_num_tokens == 80
+
+
+def test_tiered_reuses_surviving_local_blocks_without_transfers():
+    manager, req, _ = _tiered_request()
+    _seed_local(manager, req, 64, 64)
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+    cache._evict(req.block_hashes[3])
+    assert manager.get_computed_blocks(req)[1] == 0
+    store = _Store()
+    manager.snapshot_store_planner = SnapshotStorePlanner(manager.coordinator, [store])
+    assert manager.get_computed_blocks(req)[1] == 64
+    assert not store.loads

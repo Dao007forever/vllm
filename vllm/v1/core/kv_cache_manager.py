@@ -27,6 +27,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     get_kv_cache_kind,
 )
+from vllm.v1.core.tiered_snapshot import SnapshotStorePlanner
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -209,6 +210,7 @@ class KVCacheManager:
             enable_snapshot_cache=enable_snapshot_cache,
         )
         self.uses_snapshots = self.coordinator.snapshot_cache is not None
+        self.snapshot_store_planner: SnapshotStorePlanner | None = None
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
         # junction costs a forward pass and displaces the block-boundary stop.
@@ -442,6 +444,11 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        if self.snapshot_store_planner is not None:
+            self.snapshot_store_planner.prefetch(request, max_cache_hit_length)
+            # Tiered imports are all-or-nothing, including the local prefix.
+            if request.has_failed_kv_load:
+                return self.empty_kv_cache_blocks, 0, 0
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length, request.num_tokens
