@@ -1,0 +1,583 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Focused unit tests for SnapshotCache eviction, ranking, and lookup."""
+
+from __future__ import annotations
+
+import weakref
+from dataclasses import dataclass
+
+import pytest
+
+from tests.v1.core.test_prefix_caching import make_request
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    init_none_hash,
+    make_block_hash_with_group_id,
+)
+from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
+from vllm.v1.core.snapshot_cache import SnapshotCache, SnapshotNode
+from vllm.v1.kv_cache_interface import PrefixLookupGroup
+
+
+class _FullGroupManager:
+    can_refill_context = False
+    requires_full_context = True
+
+
+class _WindowGroupManager:
+    can_refill_context = False
+    requires_full_context = False
+
+
+@dataclass(frozen=True)
+class _FakeManagerConfig:
+    manager_cls: type
+
+
+def _make_key(label: str) -> BlockHash:
+    return BlockHash(label.encode().ljust(32, b"\x00"))
+
+
+def _make_dual_pool_cache(
+    host_blocks: int = 8,
+    gpu_blocks: int = 8,
+    block_size: int = 16,
+    host_block_size: int | None = None,
+) -> tuple[SnapshotCache, SnapshotBlockPool, SnapshotBlockPool]:
+    """Build a SnapshotCache with a full-context host pool (gid 0) and a
+    latest-block window GPU pool (gid 1)."""
+    host_pool = SnapshotBlockPool(
+        num_gpu_blocks=host_blocks,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    gpu_pool = SnapshotBlockPool(
+        num_gpu_blocks=gpu_blocks,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    groups = [
+        PrefixLookupGroup(
+            _FakeManagerConfig(_FullGroupManager), host_block_size or block_size, [0]
+        ),  # type: ignore[arg-type]
+        PrefixLookupGroup(_FakeManagerConfig(_WindowGroupManager), block_size, [1]),  # type: ignore[arg-type]
+    ]
+    cache = SnapshotCache(
+        hash_block_size=block_size,
+        groups=groups,
+        block_pools=[weakref.proxy(host_pool), weakref.proxy(gpu_pool)],
+    )
+    host_pool.snapshot_cache = cache
+    gpu_pool.snapshot_cache = cache
+    return cache, host_pool, gpu_pool
+
+
+def _alloc_cached_block(
+    pool: SnapshotBlockPool,
+    key: BlockHash,
+    gid: int,
+    num_tokens: int,
+    *,
+    release_reader: bool = True,
+) -> KVCacheBlock:
+    (blk,) = pool.get_new_blocks(1)
+    pool._insert_block_hash(
+        make_block_hash_with_group_id(key, gid), blk, num_tokens=num_tokens
+    )
+    if release_reader:
+        pool.free_blocks([blk])
+    return blk
+
+
+def _insert_blocks(
+    cache: SnapshotCache,
+    prefix_hash: BlockHash,
+    parent: BlockHash | None,
+    num_tokens: int,
+    first_block: list[int],
+    blocks_by_group: list[list[KVCacheBlock]],
+    num_prompt_tokens: int,
+    *,
+    block_hashes: list[BlockHash] | None = None,
+) -> None:
+    logical = [
+        [
+            pool.logical_block(b.block_hash, b)
+            for b in blocks
+            if b.block_hash is not None
+        ]
+        for pool, blocks in zip(cache.block_pools, blocks_by_group)
+    ]
+    if block_hashes is None:
+        block_hashes = [prefix_hash]
+        ancestor = parent
+        while ancestor is not None:
+            node = cache.nodes[ancestor]
+            block_hashes[:0] = node.edge_hashes
+            ancestor = node.parent
+        assert len(block_hashes) * cache.hash_block_size == num_tokens
+    cache.insert(
+        prefix_hash,
+        SnapshotNode(parent, num_tokens, first_block, logical),
+        num_prompt_tokens,
+        block_hashes=block_hashes,
+    )
+
+
+def test_radix_index_matches_backward_scan():
+    """Routing forks count toward shared prefixes but never produce hits."""
+    import hashlib
+    import random
+
+    rng = random.Random(73790)
+    cache, hp, gp = _make_dual_pool_cache(host_blocks=256, gpu_blocks=256)
+    block_size = 16
+
+    def make_chain(seed_tokens: list[int]) -> list[BlockHash]:
+        hashes: list[BlockHash] = []
+        acc = b"\x00" * 32
+        for tok in seed_tokens:
+            acc = hashlib.sha256(acc + tok.to_bytes(4, "big")).digest()
+            hashes.append(BlockHash(acc))
+        return hashes
+
+    def ref_backward(hashes: list[BlockHash], max_len: int, align: int):
+        if not cache.nodes:
+            return None
+        cap = min(max_len, cache.max_tokens)
+        end = (cap // align) * align // block_size
+        step = align // block_size
+        for pos in range(end, 0, -step):
+            if (k := hashes[pos - 1]) in cache.nodes:
+                return k
+        return None
+
+    shared_prefix = list(range(1, 21))
+    chain_a = make_chain(shared_prefix + list(range(100, 120)))
+    chain_b = make_chain(shared_prefix + list(range(200, 220)))
+
+    ha = _alloc_cached_block(hp, chain_a[-1], 0, 640)
+    ga = _alloc_cached_block(gp, chain_a[-1], 1, 640)
+    _insert_blocks(
+        cache, chain_a[-1], None, 640, [0, 39], [[ha], [ga]], 640, block_hashes=chain_a
+    )
+    hb = _alloc_cached_block(hp, chain_b[-1], 0, 640)
+    gb = _alloc_cached_block(gp, chain_b[-1], 1, 640)
+    _insert_blocks(
+        cache, chain_b[-1], None, 640, [0, 39], [[hb], [gb]], 640, block_hashes=chain_b
+    )
+
+    split_key = chain_a[19]
+    assert split_key not in cache.nodes
+    assert cache.nodes[chain_a[-1]].parent == split_key
+    assert cache.nodes[chain_b[-1]].parent == split_key
+    assert ha.block_id in hp._held and hb.block_id in hp._held
+
+    hit, matched = cache.find_snapshot_and_prefix(chain_a, 320, 640, 16)
+    assert hit is None and matched == 640
+    hit2, matched2 = cache.find_snapshot_and_prefix(
+        make_chain(shared_prefix + [999] * 20), 320, 640, 16
+    )
+    assert hit2 is None and matched2 == 320
+
+    # A short query can end inside a compressed edge without a resumable hit.
+    assert cache.find_snapshot_and_prefix(chain_a[:4], 64, 64, 16) == (None, 64)
+
+    cache._evict(chain_b[-1])
+    assert cache.nodes[chain_a[-1]].parent is None
+    assert cache.find_snapshot(chain_a, 640, 16) == chain_a[-1]
+
+    live_chains: list[list[BlockHash]] = [chain_a]
+    for step_i in range(60):
+        base = list(range(1, rng.randint(2, 12)))
+        tail = [rng.randint(1, 4) for _ in range(rng.randint(1, 30))]
+        ch = make_chain(base + tail)
+        live_chains.append(ch)
+        pos_blocks = rng.randint(1, len(ch))
+        key = ch[pos_blocks - 1]
+        if key not in cache.nodes:
+            parent = cache.find_snapshot(ch, (pos_blocks - 1) * block_size, block_size)
+            h_blk = _alloc_cached_block(hp, key, 0, pos_blocks * block_size)
+            g_blk = _alloc_cached_block(gp, key, 1, pos_blocks * block_size)
+            _insert_blocks(
+                cache,
+                key,
+                parent,
+                pos_blocks * block_size,
+                [0, pos_blocks - 1],
+                [[h_blk], [g_blk]],
+                pos_blocks * block_size,
+                block_hashes=ch,
+            )
+        if step_i % 5 == 0 and len(cache.nodes) > 4:
+            victim = rng.choice(list(cache.nodes))
+            cache._evict(victim)
+        for align in (16, 32, 64):
+            q = rng.choice(live_chains)
+            max_len = rng.randint(0, len(q) * block_size)
+            assert cache.find_snapshot(q, max_len, align) == ref_backward(
+                q, max_len, align
+            )
+
+    cache.clear()
+    assert not cache.nodes and not cache._root_edges and not cache._forks
+    assert hp.reset_prefix_cache()
+    assert gp.reset_prefix_cache()
+
+
+def test_radix_index_inherits_across_late_prefix_and_fork_eviction():
+    """Insert a shorter snapshot inside an edge, then promote and evict a fork."""
+    cache, hp, gp = _make_dual_pool_cache()
+    a, b, c, d = (_make_key(x) for x in "abcd")
+    lengths = [(a, 16), (b, 32), (c, 48), (d, 48)]
+    host = {k: _alloc_cached_block(hp, k, 0, n) for k, n in lengths}
+    gpu = {k: _alloc_cached_block(gp, k, 1, n) for k, n in lengths}
+
+    def insert(path: list[BlockHash]):
+        key = path[-1]
+        end = len(path) * 16
+        parent = cache.find_snapshot(path, end - 16, 16)
+        start = cache.nodes[parent].num_tokens // 16 if parent is not None else 0
+        _insert_blocks(
+            cache,
+            key,
+            parent,
+            end,
+            [0, len(path) - 1],
+            [[host[k] for k in path[start:]], [gpu[key]]],
+            end,
+            block_hashes=path,
+        )
+
+    def check_blocks():
+        for key in (c, d):
+            out: list[list[KVCacheBlock]] = [[], []]
+            assert cache.get_snapshot_blocks(cache.nodes[key], out, hp.null_block) == 48
+            assert out[0] == [host[a], host[b], host[key]]
+            assert out[1] == [hp.null_block, hp.null_block, gpu[key]]
+
+    insert([a, b, c])
+    insert([a])
+    insert([a, b, d])
+    assert cache.nodes[a].children == {c, d}
+    assert cache.find_snapshot([a, b], 32, 16) == a
+    check_blocks()
+
+    insert([a, b])
+    # The shared prefix can extend past the last aligned snapshot.
+    assert cache.find_snapshot_and_prefix([a, b, c], 48, 48, 32) == (b, 48)
+    assert set(cache.nodes[a].children) == {b}
+    assert cache.nodes[b].children == {c, d}
+    assert [b.key for b in cache.nodes[c].blocks[0]] == [host[c].block_hash]
+    assert [b.key for b in cache.nodes[d].blocks[0]] == [host[d].block_hash]
+    assert hp.logical_blocks[host[b].block_hash].owners == b
+    check_blocks()
+
+    cache._evict(b)
+    assert hp.logical_blocks[host[b].block_hash].owners == b
+    assert not gp.is_key_held(gpu[b].block_hash)
+    assert [b.key for b in cache.nodes[c].blocks[0]] == [host[c].block_hash]
+    assert [b.key for b in cache.nodes[d].blocks[0]] == [host[d].block_hash]
+    assert cache.nodes[a].children == {c, d}
+    assert cache.find_snapshot([a, b], 32, 16) == a
+    check_blocks()
+    insert([a, b])
+    assert cache.find_snapshot([a, b], 32, 16) == b
+    check_blocks()
+    cache._evict(b)
+    cache._evict(a)
+    check_blocks()
+    hp.evict_blocks({host[b].block_id})
+    assert not cache.nodes
+    assert hp.reset_prefix_cache()
+    assert gp.reset_prefix_cache()
+
+
+def test_tombstone_keeps_only_complete_prefix_across_new_branches():
+    cache, hp, gp = _make_dual_pool_cache(host_block_size=32)
+    a, b, c = (_make_key(k) for k in "abc")
+    full = _alloc_cached_block(hp, b, 0, 32)
+    partial = _alloc_cached_block(hp, c, 0, 48)
+    state = _alloc_cached_block(gp, c, 1, 48)
+    _insert_blocks(
+        cache,
+        c,
+        None,
+        48,
+        [0, 2],
+        [[full, partial], [state]],
+        48,
+        block_hashes=[a, b, c],
+    )
+
+    for label in ("d", "e", "f"):
+        if label == "f":
+            cache._evict(c)
+            assert not hp.is_key_held(partial.block_hash)
+            assert not gp.is_key_held(state.block_hash)
+        key = _make_key(label)
+        path = [a, b, c, key]
+        parent = cache.find_snapshot(path, 48, 16)
+        tail = _alloc_cached_block(hp, key, 0, 64)
+        window = _alloc_cached_block(gp, key, 1, 64)
+        host = [tail] if parent is not None else [full, tail]
+        _insert_blocks(
+            cache, key, parent, 64, [0, 3], [host, [window]], 64, block_hashes=path
+        )
+
+    assert cache.find_snapshot([a, b, c], 48, 16) is None
+    assert hp.logical_blocks[full.block_hash].owners == c
+    for node in cache.nodes.values():
+        out: list[list[KVCacheBlock]] = [[], []]
+        cache.get_snapshot_blocks(node, out, hp.null_block)
+        assert len(node.blocks[0]) == 1 and out[0][0] is full
+    hp.evict_blocks({full.block_id})
+    assert not cache.nodes and not cache._forks
+    assert not hp._held and not gp._held
+
+
+def test_prefix_owner_pruned_after_last_child():
+    """A long prefix stays owned once, including during lazy offload preview."""
+    n = 128
+    cache, hp, gp = _make_dual_pool_cache(host_blocks=n + 3)
+    path = [_make_key(str(i)) for i in range(n + 2)]
+    blocks = [_alloc_cached_block(hp, k, 0, 16 * (i + 1)) for i, k in enumerate(path)]
+    states = [
+        _alloc_cached_block(gp, path[i - 1], 1, 16 * i) for i in (n, n + 1, n + 2)
+    ]
+    parent = None
+    for i, state in zip((n, n + 1, n + 2), states):
+        start = i - 1 if parent is not None else 0
+        _insert_blocks(
+            cache,
+            path[i - 1],
+            parent,
+            i * 16,
+            [0, i - 1],
+            [blocks[start:i], [state]],
+            i * 16,
+            block_hashes=path,
+        )
+        parent = path[i - 1]
+    cache._evict(path[n - 1])
+    cache._evict(path[n])
+    leaf = cache.nodes[path[-1]]
+    assert len(leaf.blocks[0]) <= 2
+    assert cache.find_snapshot(path, 16 * (n + 1), 16) is None
+    out: list[list[KVCacheBlock]] = [[], []]
+    cache.get_snapshot_blocks(leaf, out, hp.null_block)
+    assert out[0] == blocks
+    assert {b.block_id for b in hp.get_offload_candidates(n + 2)} == {
+        b.block_id for b in blocks
+    }
+    assert len(hp._held) == n + 2
+    cache._evict(path[-1])
+    assert not hp._held and not gp._held
+    assert not cache._forks and not cache._root_edges
+    assert not hp.logical_blocks and not gp.logical_blocks
+
+
+def test_radix_index_walks_deep_forks_iteratively():
+    """A long chain of divergences can be traversed without recursion."""
+    cache, hp, gp = _make_dual_pool_cache()
+    depth = 1500
+    hashes = [_make_key(str(i)) for i in range(depth)]
+
+    def insert(path: list[BlockHash]):
+        end = len(path) * 16
+        parent = hashes[0] if len(path) > 1 else None
+        _insert_blocks(
+            cache, path[-1], parent, end, [0, 0], [[], []], end, block_hashes=path
+        )
+
+    insert(hashes[:1])
+    insert(hashes)
+    for i in range(depth - 1, 1, -1):
+        insert(hashes[:i] + [_make_key(f"branch-{i}")])
+    assert len(cache.nodes[hashes[0]].children) == depth - 1
+    assert cache.snapshot_parent(cache.nodes[hashes[-1]]) is cache.nodes[hashes[0]]
+    cache._evict(hashes[0])
+    assert cache.snapshot_parent(cache.nodes[hashes[-1]]) is None
+    cache.clear()
+    assert hp.reset_prefix_cache()
+    assert gp.reset_prefix_cache()
+
+
+def test_logical_ownership_cow_redirect_and_pool_isolation():
+    """Two snapshots share a GPU key held by GPU block 7 while host block 7
+    holds an independent dependency. Moving the GPU key to GPU block 12
+    redirects both snapshots without rewriting their keys, keeps host block 7
+    untouched, keeps old GPU block 7 pinned until its active reader releases,
+    and invalidation with no replacement drops affected hits."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=16, gpu_blocks=16)
+
+    host_pad = host_pool.get_new_blocks(6)
+    gpu_pad = gpu_pool.get_new_blocks(6)
+
+    key_s1 = _make_key("s1")
+    key_s2 = _make_key("s2")
+    shared_gpu_bh = _make_key("shared_gpu")
+
+    h7 = _alloc_cached_block(host_pool, key_s1, 0, 16)
+    g7 = _alloc_cached_block(gpu_pool, shared_gpu_bh, 1, 16, release_reader=False)
+    assert h7.block_id == 7 and g7.block_id == 7
+    assert g7.ref_cnt == 1
+
+    h8 = _alloc_cached_block(host_pool, key_s2, 0, 16)
+    gpu_mid = gpu_pool.get_new_blocks(4)
+    (g12,) = gpu_pool.get_new_blocks(1)
+    assert g12.block_id == 12
+    gpu_pool.free_blocks([g12])
+
+    _insert_blocks(cache, key_s1, None, 16, [0, 0], [[h7], [g7]], 16)
+    _insert_blocks(cache, key_s2, None, 16, [0, 0], [[h8], [g7]], 16)
+    s1_keys_before = [list(ks) for ks in cache.nodes[key_s1].blocks]
+    s2_keys_before = [list(ks) for ks in cache.nodes[key_s2].blocks]
+    shared = cache.nodes[key_s1].blocks[1][0]
+    assert shared is cache.nodes[key_s2].blocks[1][0]
+    assert shared.holder is g7
+    h7_hash_before = h7.block_hash
+    assert h7.block_id in host_pool._held
+
+    # Move GPU key from GPU block 7 to GPU block 12 (CoW).
+    gpu_pool.move_block_hashes(g7, g12)
+    assert shared.holder is g12
+
+    # Both snapshots resolve to GPU block 12 without rewriting their keys.
+    assert cache.nodes[key_s1].blocks == s1_keys_before
+    assert cache.nodes[key_s2].blocks == s2_keys_before
+    out1: list[list[KVCacheBlock]] = [[], []]
+    out2: list[list[KVCacheBlock]] = [[], []]
+    assert (
+        cache.get_snapshot_blocks(cache.nodes[key_s1], out1, gpu_pool.null_block) == 16
+    )
+    assert (
+        cache.get_snapshot_blocks(cache.nodes[key_s2], out2, gpu_pool.null_block) == 16
+    )
+    assert out1[1] == [g12] and out2[1] == [g12]
+    assert out1[0] == [h7]
+
+    # Host block 7 kept its hash, owner, and held state completely untouched.
+    assert h7_hash_before is not None
+    assert h7.block_hash == h7_hash_before
+    assert h7.block_id in host_pool._held
+    assert host_pool.logical_blocks[h7_hash_before].holder is h7
+
+    # Old GPU block 7 becomes reusable only after its active reader releases.
+    assert g7.prev_free_block is None and g7.block_id not in gpu_pool._held
+    assert g12.block_id in gpu_pool._held
+    gpu_pool.free_blocks([g7])
+    assert g7.prev_free_block is not None and g7.block_id not in gpu_pool._held
+
+    # Invalidating GPU block 12 with no replacement drops affected snapshots
+    # safely and returns host block 7 to host_pool's free queue.
+    gpu_pool.evict_blocks({g12.block_id})
+    assert key_s1 not in cache.nodes and key_s2 not in cache.nodes
+    assert h7.block_id not in host_pool._held
+    assert h7.prev_free_block is not None
+
+    host_pool.free_blocks(host_pad)
+    gpu_pool.free_blocks(gpu_pad + gpu_mid)
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_logical_ownership_surviving_owner_uses_replacement_copy():
+    """Dropping one snapshot keeps the shared key live across a copy eviction."""
+    cache, host, gpu = _make_dual_pool_cache()
+    a, b, shared = map(_make_key, ("a", "b", "shared"))
+    first = _alloc_cached_block(host, shared, 0, 16)
+    preferred = _alloc_cached_block(host, shared, 0, 16)
+    ga = _alloc_cached_block(gpu, a, 1, 16)
+    gb = _alloc_cached_block(gpu, b, 1, 16)
+    _insert_blocks(cache, a, None, 16, [0, 0], [[preferred], [ga]], 16)
+    _insert_blocks(cache, b, None, 16, [0, 0], [[first], [gb]], 16)
+
+    gpu.evict_blocks({ga.block_id})
+    assert a not in cache.nodes
+    out: list[list[KVCacheBlock]] = [[], []]
+    cache.get_snapshot_blocks(cache.nodes[b], out, host.null_block)
+    assert out == [[preferred], [gb]]
+
+    host.evict_blocks({preferred.block_id})
+    cache.get_snapshot_blocks(cache.nodes[b], out, host.null_block)
+    assert out == [[first], [gb]]
+    host.evict_blocks({first.block_id})
+    assert not cache.nodes
+    assert gb.prev_free_block is not None
+
+
+def test_snapshot_bulk_resolution_preserves_unheld_keys_and_order():
+    cache, host, gpu = _make_dual_pool_cache()
+    a, b = _make_key("a"), _make_key("b")
+    held = _alloc_cached_block(host, a, 0, 16)
+    unheld = _alloc_cached_block(host, b, 0, 32)
+    state = _alloc_cached_block(gpu, a, 1, 16)
+    _insert_blocks(cache, a, None, 16, [0, 0], [[held], [state]], 16)
+    assert held.block_hash is not None and unheld.block_hash is not None
+    keys = [held.block_hash, unheld.block_hash, held.block_hash]
+    handles = [host.logical_block(k) for k in keys]
+    assert [logical.holder for logical in handles] == [held, unheld, held]
+    assert handles[0] is handles[2]
+    assert not host.is_key_held(unheld.block_hash)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_partial_promotion_has_one_logical_holder(existing: bool):
+    """A partial owner survives promotion and shares any existing full key."""
+    init_none_hash(sha256)
+    req = make_request("promote", list(range(32)), 16, sha256)
+    a, b = req.block_hashes
+    cache, host, gpu = _make_dual_pool_cache(host_block_size=32)
+    part = _alloc_cached_block(host, a, 0, 16, release_reader=False)
+    state = _alloc_cached_block(gpu, a, 1, 16)
+    _insert_blocks(cache, a, None, 16, [0, 0], [[part], [state]], 16)
+    original = cache.nodes[a].blocks[0][0]
+    old_key = original.key
+    target = original
+    if existing:
+        full = _alloc_cached_block(host, b, 0, 32)
+        state_b = _alloc_cached_block(gpu, b, 1, 32)
+        _insert_blocks(cache, b, a, 32, [0, 1], [[full], [state_b]], 32)
+        target = cache.nodes[b].blocks[0][0]
+        assert target is not original
+
+    host.cache_full_blocks(req, [part], 0, 1, 32, 0)
+    host.free_blocks([part])
+    assert old_key not in host.logical_blocks
+    assert part.block_hash is not None
+    assert host.logical_blocks[part.block_hash] is target
+    assert cache.nodes[a].blocks[0][0] is target
+    if existing:
+        assert original.owners is None
+        assert target.owners == {a, b}
+        assert target.holder is full
+        host.evict_blocks({full.block_id})
+        assert cache.nodes[b].blocks[0][0] is target
+    assert target.holder is part
+    out: list[list[KVCacheBlock]] = [[], []]
+    assert cache.get_snapshot_blocks(cache.nodes[a], out, host.null_block) == 16
+    assert out == [[part], [state]]
+    host.evict_blocks({part.block_id})
+    assert not cache.nodes and not host.logical_blocks and not gpu.logical_blocks
+
+
+def test_rejected_reset_preserves_logical_ownership():
+    cache, host, gpu = _make_dual_pool_cache()
+    key = _make_key("active")
+    block = _alloc_cached_block(host, key, 0, 16, release_reader=False)
+    state = _alloc_cached_block(gpu, key, 1, 16)
+    _insert_blocks(cache, key, None, 16, [0, 0], [[block], [state]], 16)
+    logical = cache.nodes[key].blocks[0][0]
+
+    assert not host.reset_prefix_cache()
+    assert host.logical_blocks[logical.key] is logical
+    host.free_blocks([block])
+    assert block.prev_free_block is None
+    assert host.reset_prefix_cache()
+    assert not cache.nodes and not host.logical_blocks and not gpu.logical_blocks
+    assert logical.owners is None
+    assert state.prev_free_block is not None
