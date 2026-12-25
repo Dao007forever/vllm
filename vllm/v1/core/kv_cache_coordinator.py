@@ -598,7 +598,12 @@ class KVCacheCoordinator(ABC):
             self._cache_snapshot(request, pos)
 
     def _cache_snapshot(
-        self, request: Request, pos: int, parent: BlockHash | None = None
+        self,
+        request: Request,
+        pos: int,
+        parent: BlockHash | None = None,
+        *,
+        loaded_tables: tuple[list[KVCacheBlock], ...] | None = None,
     ) -> BlockHash | None:
         """Index this boundary and return the nearest live snapshot through it."""
         cache = self.snapshot_cache
@@ -625,7 +630,11 @@ class KVCacheCoordinator(ABC):
             start = ancestor.num_tokens if ancestor is not None else 0
             for gid in gids:
                 manager = self.single_type_managers[gid]
-                table = manager.req_to_blocks[request.request_id]
+                table = (
+                    loaded_tables[gid]
+                    if loaded_tables is not None
+                    else manager.req_to_blocks[request.request_id]
+                )
                 cache.add_optional_blocks(
                     node, key, gid, table[start // size : pos // size]
                 )
