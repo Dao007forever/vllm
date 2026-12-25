@@ -141,3 +141,73 @@ def test_only_remote_checkpoint_needed_for_local_suffix():
     assert so.scheduled_new_reqs[0].num_computed_tokens == 64
     assert store.stats["reads"] == 1
     assert store.stats["local_copies"] == 2
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+@pytest.mark.parametrize("failure", ["lookup", "get", None])
+def test_lookup_order_and_failure_with_local_prefix(parallel, failure):
+    init_none_hash(sha256)
+    replay = build_scheduler("mamba", 160, parallel=parallel)
+    scheduler, _, store = replay
+    a = _request("a")
+    _seed_local(scheduler.kv_cache_manager, a, 64, 32)
+    store.keys.add(make_block_hash_with_group_id(a.block_hashes[3], 1))
+    store.fail_lookup = failure == "lookup"
+    scheduler.add_request(a)
+    # Parallel starts before the radix walk. Serial only needs the two
+    # unverified Mamba checkpoints because all four attention blocks are local.
+    assert store.stats["queries"] == (8 if parallel else 0)
+    execute_step(*replay)
+    assert store.stats["queries"] == (8 if parallel else 2)
+    if failure == "get":
+        store.keys.clear()
+    for _ in range(8):
+        so = execute_step(*replay)
+        if so.scheduled_new_reqs:
+            break
+    expected = {"get": 0, "lookup": 32, None: 64}
+    assert so.scheduled_new_reqs[0].num_computed_tokens == expected[failure]
+    assert store.stats["failed"] == int(failure == "get")
+    assert store.stats["loads"] == int(failure != "lookup")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_write_back_holds_source_until_put_finishes(fail):
+    init_none_hash(sha256)
+    replay = build_scheduler("mamba", 160, write_back=True)
+    scheduler, _, store = replay
+    manager = scheduler.kv_cache_manager
+    free = manager.get_num_free_blocks()
+    store.fail_put = fail
+    a = _request("first")
+    scheduler.add_request(a)
+    for _ in range(8):
+        execute_step(*replay)
+        if a.is_finished():
+            break
+    assert a.is_finished() and "first" in store.saves
+    checkpoint = make_block_hash_with_group_id(a.block_hashes[3], 1)
+    holder = manager.block_pool.logical_blocks[checkpoint].holder
+    assert holder.ref_cnt > 0
+    assert manager.get_num_free_blocks() < free
+    execute_step(*replay)
+    assert not store.keys
+    execute_step(*replay)
+    assert not store.saves and manager.get_num_free_blocks() == free
+    assert holder.ref_cnt == 0
+    assert store.stats["put_failures"] == int(fail)
+    assert bool(store.keys) != fail
+    # Flush HBM so the only possible source for the second request is put().
+    assert manager.reset_prefix_cache()
+    b = _request("next")
+    scheduler.add_request(b)
+    for _ in range(8):
+        so = execute_step(*replay)
+        if so.scheduled_new_reqs:
+            break
+    assert so.scheduled_new_reqs[0].num_computed_tokens == (0 if fail else 64)
+    for _ in range(8):
+        if b.is_finished() and not store.saves:
+            break
+        execute_step(*replay)
+    assert manager.get_num_free_blocks() == free

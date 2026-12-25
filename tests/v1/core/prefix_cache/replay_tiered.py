@@ -31,16 +31,19 @@ LAYOUTS = {
 
 
 @lru_cache
-def config(mode, lookup_steps, load_steps, budget):
+def config(mode, lookup_steps, load_steps, budget, parallel, write_back):
     transfer = None
     if mode == "async":
         transfer = KVTransferConfig(
             kv_connector="SimConnector",
             kv_connector_module_path=SimConnector.__module__,
-            kv_role="kv_consumer",
+            kv_role="kv_both" if write_back else "kv_consumer",
             kv_load_failure_policy="recompute",
             kv_connector_extra_config=dict(
-                lookup_steps=lookup_steps, load_steps=load_steps
+                lookup_steps=lookup_steps,
+                load_steps=load_steps,
+                parallel=parallel,
+                write_back=write_back,
             ),
         )
     cfg = create_test_vllm_config(
@@ -67,8 +70,16 @@ def config(mode, lookup_steps, load_steps, budget):
     return cfg
 
 
-def build_scheduler(layout, budget, mode="async", lookup_steps=1, load_steps=2):
-    cfg = config(mode, lookup_steps, load_steps, budget)
+def build_scheduler(
+    layout,
+    budget,
+    mode="async",
+    lookup_steps=1,
+    load_steps=2,
+    parallel=True,
+    write_back=False,
+):
+    cfg = config(mode, lookup_steps, load_steps, budget, parallel, write_back)
     kv = _make_hybrid_kv_cache_config(16, budget, LAYOUTS[layout])
     scheduler = Scheduler(
         vllm_config=cfg,
@@ -86,7 +97,7 @@ def build_scheduler(layout, budget, mode="async", lookup_steps=1, load_steps=2):
         store = ReplayStore()
         if mode == "sync":
             manager.snapshot_store_planner = SnapshotStorePlanner(
-                manager.coordinator, [store]
+                manager.coordinator, [store], parallel=parallel
             )
     worker = KVCacheSimWorker(cfg, 0, 0, "env://")
     # Only execute_model runs. No device or process group is initialized.
@@ -133,10 +144,19 @@ def workload(seed, kind):
 
 
 def simulate(
-    seed, kind, layout, budget, mode="async", lookup_steps=1, load_steps=2, empty=False
+    seed,
+    kind,
+    layout,
+    budget,
+    mode="async",
+    lookup_steps=1,
+    load_steps=2,
+    empty=False,
+    parallel=True,
+    write_back=False,
 ):
     scheduler, worker, store = build_scheduler(
-        layout, budget, mode, lookup_steps, load_steps
+        layout, budget, mode, lookup_steps, load_steps, parallel, write_back
     )
     hits: dict[str, int] = {}
     steps = work = preempts = 0
@@ -169,10 +189,15 @@ def simulate(
                 hits.setdefault(item.req_id, item.num_computed_tokens)
         for r, (_, _, n) in zip(pending, requests[j : j + 4]):
             assert list(r.output_token_ids) == [42] * n
+    while store.saves:
+        execute_step(scheduler, worker, store)
+        steps += 1
+        assert steps < 15000
     assert len(hits) == len(requests)
     assert not store.pending and not store.reads
     if isinstance(scheduler.connector, SimConnector):
         assert not scheduler.connector.lookups and not scheduler.connector.plans
+        assert not scheduler.connector.save_holds
     return dict(
         seed=seed,
         kind=kind,
@@ -193,9 +218,17 @@ def main():
     parser.add_argument("--mode", choices=("async", "sync", "local"), default="async")
     parser.add_argument("--lookup-steps", type=int, default=1)
     parser.add_argument("--load-steps", type=int, default=2)
+    parser.add_argument("--lookup-order", choices=("parallel", "serial"))
+    parser.add_argument(
+        "--write-back",
+        action="store_true",
+        help="Put materialized blocks at request completion",
+    )
     parser.add_argument("--empty", action="store_true")
     parser.add_argument("--grid", action="store_true", help="Run all 210 scenarios")
     args = parser.parse_args()
+    if args.write_back and args.mode != "async":
+        parser.error("--write-back requires async mode")
     if min(args.lookup_steps, args.load_steps) < 0:
         parser.error("step counts must be non-negative")
     init_none_hash(sha256)
@@ -219,6 +252,12 @@ def main():
                     lookup_steps=args.lookup_steps,
                     load_steps=args.load_steps,
                     empty=args.empty,
+                    parallel=(
+                        args.lookup_order
+                        or ("parallel" if args.mode == "async" else "serial")
+                    )
+                    == "parallel",
+                    write_back=args.write_back,
                 )
             ),
             flush=True,

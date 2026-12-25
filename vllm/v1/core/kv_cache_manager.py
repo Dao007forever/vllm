@@ -446,6 +446,9 @@ class KVCacheManager:
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         if self.snapshot_store_planner is not None:
             self.snapshot_store_planner.prefetch(request, max_cache_hit_length)
+            # Tiered imports are all-or-nothing, including the local prefix.
+            if request.has_failed_kv_load:
+                return self.empty_kv_cache_blocks, 0, 0
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length, request.num_tokens

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass
 
 import pytest
@@ -905,12 +905,19 @@ class _Store:
 
     def lookup(self, keys):
         self.queries.append(set(keys))
-        return self.keys.intersection(keys)
+        result = Future()
+        result.set_result(self.keys.intersection(keys))
+        return result
 
-    def load(self, destinations):
+    def get(self, destinations):
         assert self.keys.issuperset(destinations)
         self.loads.update(destinations)
-        return not self.fail
+        result = Future()
+        result.set_result(not self.fail)
+        return result
+
+    def put(self, sources):
+        raise AssertionError("Lookup must never write back to a store")
 
 
 def _tiered_request(groups=("full", "mamba"), *, size=16, count=32):
@@ -951,11 +958,10 @@ def test_tiered_store_hole_inside_local_hit(parallel):
     suffix = {key(0, p) for p in range(80, 129, 16)}
     cpu = _Store(key(0, 16), *suffix)
     remote = _Store(*suffix, key(1, 128))
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        manager.snapshot_store_planner = SnapshotStorePlanner(
-            manager.coordinator, [cpu, remote], executor=workers if parallel else None
-        )
-        blocks, hit, _ = manager.get_computed_blocks(req)
+    manager.snapshot_store_planner = SnapshotStorePlanner(
+        manager.coordinator, [cpu, remote], parallel=parallel
+    )
+    blocks, hit, _ = manager.get_computed_blocks(req)
     assert hit == 128
     assert (key(0, 16) in cpu.queries[0]) == parallel
     assert (key(0, 80) in remote.queries[0]) == parallel
@@ -1015,7 +1021,7 @@ def test_tiered_full_attention_gap_blocks_later_checkpoints():
 
 
 @pytest.mark.parametrize("count", [8, 32])
-def test_tiered_failed_import_preserves_local_hit(count):
+def test_tiered_failed_get_restarts_only_the_affected_request(count):
     manager, req, key = _tiered_request(count=count)
     _seed_local(manager, req, 64, 64)
     pool = manager.block_pool
@@ -1025,12 +1031,18 @@ def test_tiered_failed_import_preserves_local_hit(count):
     manager.snapshot_store_planner = SnapshotStorePlanner(
         manager.coordinator, [kv, stale]
     )
-    assert manager.get_computed_blocks(req)[1] == 64
+    # No space to start the import preserves the local hit. A failed get
+    # invalidates the entire attempt, including the otherwise valid prefix.
+    expected = 0 if count == 32 else 64
+    assert manager.get_computed_blocks(req)[1] == expected
     assert bool(stale.loads) == (count == 32)
     assert pool.get_num_free_blocks() == before
     for k in kv.keys | stale.keys:
         assert pool.cached_block_hash_to_block.get_one_block(k) is None
-    assert manager.get_computed_blocks(req)[1] == 64
+    assert manager.get_computed_blocks(req)[1] == expected
+    manager.snapshot_store_planner = None
+    probe = make_request("probe", list(range(129)), 16, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 64
 
 
 def test_tiered_partial_state():
