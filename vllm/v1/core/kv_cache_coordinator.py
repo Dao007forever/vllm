@@ -11,7 +11,6 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    BlockHashWithGroupId,
     KVCacheBlock,
     make_block_hash_with_group_id,
     null_head_len,
@@ -31,7 +30,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SparseSlidingWindowManager,
     create_single_type_manager,
 )
-from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
+from vllm.v1.core.snapshot_block_pool import LogicalBlock, SnapshotBlockPool
 from vllm.v1.core.snapshot_cache import SnapshotCache, SnapshotNode
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -611,16 +610,14 @@ class KVCacheCoordinator(ABC):
         if node is None:
             if parent is None:
                 parent = cache.find_snapshot(hashes, pos - step, step)
-            built = self._build_snapshot(hashes, pos, parent, request)
-            if built is None:
+            node = self._build_snapshot(hashes, pos, parent, request)
+            if node is None:
                 return parent
-            node, preferred_blocks = built
             cache.insert(
                 key,
                 node,
                 request.num_prompt_tokens,
                 block_hashes=hashes,
-                preferred_blocks=preferred_blocks,
             )
 
         for _, size, gids in cache.optional_context_groups:
@@ -640,7 +637,7 @@ class KVCacheCoordinator(ABC):
         pos: int,
         parent: BlockHash | None,
         request: Request | None = None,
-    ) -> tuple[SnapshotNode, list[list[KVCacheBlock]]] | None:
+    ) -> SnapshotNode | None:
         managers = self.single_type_managers
         cache = self.snapshot_cache
         assert cache is not None
@@ -648,8 +645,7 @@ class KVCacheCoordinator(ABC):
         first_block = [0] * len(managers)
         parent_tokens = cache.nodes[parent].num_tokens if parent is not None else 0
 
-        keys_by_group: list[list[BlockHashWithGroupId]] = [[] for _ in managers]
-        blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in managers]
+        blocks_by_group: list[list[LogicalBlock]] = [[] for _ in managers]
         for group in cache.fixed_context_groups:
             size = group.block_size
             first, end = group.get_required_context_block_range(pos, pos)
@@ -663,7 +659,6 @@ class KVCacheCoordinator(ABC):
                 table = (
                     manager.req_to_blocks.get(request.request_id, ()) if request else ()
                 )
-                keys = keys_by_group[gid]
                 blocks = blocks_by_group[gid]
                 for i in range(start, end):
                     stop = (i + 1) * size
@@ -674,8 +669,7 @@ class KVCacheCoordinator(ABC):
                             block.block_hash_num_tokens == stop
                             and block_hash is not None
                         ):
-                            keys.append(block_hash)
-                            blocks.append(block)
+                            blocks.append(pool.logical_block(block_hash, block))
                             continue
 
                     # Detached states, retired windows and partial tails may
@@ -691,14 +685,16 @@ class KVCacheCoordinator(ABC):
                         key = hashes[stop // hash_size - 1]
                         cached = pool.get_cached_block(key, [gid])
                     scoped = make_block_hash_with_group_id(key, gid)
-                    # A lookup can only borrow keys held by existing snapshots.
-                    if not cached or (request is None and not pool.is_key_held(scoped)):
+                    if not cached:
                         return None
-                    keys.append(scoped)
-                    blocks.append(cached[0])
-        if not any(keys_by_group):
+                    logical = pool.logical_block(scoped, cached[0])
+                    # A transient lookup may only borrow an existing hold.
+                    if request is None and logical.owners is None:
+                        return None
+                    blocks.append(logical)
+        if not any(blocks_by_group):
             return None
-        return SnapshotNode(parent, pos, first_block, keys_by_group), blocks_by_group
+        return SnapshotNode(parent, pos, first_block, blocks_by_group)
 
     def emit_cached_block_events(
         self,
@@ -944,7 +940,7 @@ class KVCacheCoordinator(ABC):
             if boundary > indexed and self.retention_interval is not None:
                 built = self._build_snapshot(block_hashes, boundary, key)
                 if built is not None:
-                    node = built[0]
+                    node = built
 
         hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
         for _, size, gids in cache.optional_context_groups:

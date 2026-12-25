@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from itertools import islice
 from typing import TYPE_CHECKING
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     BlockHashWithGroupId,
     KVCacheBlock,
 )
@@ -17,21 +19,41 @@ if TYPE_CHECKING:
     from vllm.v1.core.snapshot_cache import SnapshotCache
 
 
-class SnapshotBlockPool(BlockPool):
-    """Evict resumable prefixes when the free queue runs out of blocks.
+@dataclass(slots=True, eq=False)
+class LogicalBlock:
+    """One pool-local key shared by all snapshots using its current holder."""
 
-    Logical-key ownership variant: each pool selects one valid physical copy
-    per live key in `_holder` and derives idle holds in `_held` solely from
-    live keys and their holders. Reader references (`ref_cnt`) stay
-    independent of snapshot holds.
-    """
+    key: BlockHashWithGroupId
+    holder: KVCacheBlock
+    owners: BlockHash | set[BlockHash] | None = None
+
+    def add_owner(self, owner: BlockHash) -> None:
+        if self.owners is None:
+            self.owners = owner
+        elif isinstance(self.owners, set):
+            self.owners.add(owner)
+        elif self.owners != owner:
+            self.owners = {self.owners, owner}
+
+    def remove_owner(self, owner: BlockHash) -> None:
+        if isinstance(self.owners, set):
+            self.owners.remove(owner)
+            if len(self.owners) == 1:
+                self.owners = next(iter(self.owners))
+        else:
+            assert self.owners == owner
+            self.owners = None
+
+
+class SnapshotBlockPool(BlockPool):
+    """Select a holder per live key and keep idle holders off the free queue."""
 
     use_block_based_apc = False
     snapshot_cache: SnapshotCache | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._holder: dict[BlockHashWithGroupId, KVCacheBlock] = {}
+        self.logical_blocks: dict[BlockHashWithGroupId, LogicalBlock] = {}
         self._held: dict[int, KVCacheBlock] = {}
         self._moving_hashes = False
 
@@ -41,22 +63,47 @@ class SnapshotBlockPool(BlockPool):
         return self.snapshot_cache.max_tokens if self.snapshot_cache is not None else 0
 
     def is_key_held(self, key: BlockHashWithGroupId) -> bool:
-        return key in self._holder
+        return key in self.logical_blocks
 
-    def resolve_keys(self, keys: Sequence[BlockHashWithGroupId]) -> list[KVCacheBlock]:
-        """Resolve a snapshot segment in order, including any unheld cached keys."""
-        holder = self._holder
-        try:
-            return [holder[k] for k in keys]
-        except KeyError:
-            blocks = []
-            for k in keys:
-                block = holder.get(k)
-                if block is None:
-                    block = self.cached_block_hash_to_block.get_one_block(k)
-                assert block is not None
-                blocks.append(block)
-            return blocks
+    def logical_block(
+        self, key: BlockHashWithGroupId, preferred: KVCacheBlock | None = None
+    ) -> LogicalBlock:
+        """Borrow a live handle or build an unowned one until insertion succeeds."""
+        logical = self.logical_blocks.get(key)
+        if logical is not None:
+            return logical
+        if (
+            preferred is None
+            or preferred.pool is not self._weak_self
+            or not self.cached_block_hash_to_block.contain(key, preferred.block_id)
+        ):
+            preferred = self._replacement_copy(key)
+            assert preferred is not None
+        return LogicalBlock(key, preferred)
+
+    def retain(self, logical: LogicalBlock, owner: BlockHash) -> None:
+        if logical.owners is None:
+            # Build and insert are synchronous. A second live handle would
+            # leave the previous owners pointing at a stale physical copy.
+            stored = self.logical_blocks.setdefault(logical.key, logical)
+            assert stored is logical
+            logical.owners = owner
+            self._sync_block(logical.holder)
+        else:
+            logical.add_owner(owner)
+
+    def release(self, logical: LogicalBlock, owner: BlockHash) -> None:
+        logical.remove_owner(owner)
+        if logical.owners is None:
+            del self.logical_blocks[logical.key]
+            self._sync_block(logical.holder)
+
+    def clear_logical_blocks(self) -> None:
+        live = list(self.logical_blocks.values())
+        self.logical_blocks.clear()
+        for logical in live:
+            logical.owners = None
+            self._sync_block(logical.holder)
 
     def _block_keys(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
         if block.block_hash is None:
@@ -65,30 +112,32 @@ class SnapshotBlockPool(BlockPool):
         keys.extend(self.cached_block_hashes_by_block.get(block.block_id, ()))
         return keys
 
-    def live_keys_on_block(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
-        """Return live keys currently held by `block` in this pool."""
-        holder = self._holder
+    def live_blocks_on(self, block: KVCacheBlock) -> Iterator[LogicalBlock]:
+        """A physical block can hold both primary and partial keys."""
         key = block.block_hash
-        if key is None or not holder:
-            return []
-        out = [key] if holder.get(key) is block else []
-        secondary = self.cached_block_hashes_by_block.get(block.block_id)
-        if secondary is not None:
-            out.extend(k for k in secondary if holder.get(k) is block)
-        return out
+        if key is None:
+            return
+        logical = self.logical_blocks.get(key)
+        if logical is not None and logical.holder is block:
+            yield logical
+        for k in self.cached_block_hashes_by_block.get(block.block_id, ()):
+            logical = self.logical_blocks.get(k)
+            if logical is not None and logical.holder is block:
+                yield logical
 
     def _wants_hold(self, block: KVCacheBlock) -> bool:
-        holder = self._holder
         key = block.block_hash
-        if key is None or not holder:
+        if key is None:
             return False
-        if holder.get(key) is block:
+        logical = self.logical_blocks.get(key)
+        if logical is not None and logical.holder is block:
             return True
-        secondary = self.cached_block_hashes_by_block.get(block.block_id)
-        return secondary is not None and any(holder.get(k) is block for k in secondary)
+        return block.block_id in self.cached_block_hashes_by_block and any(
+            self.live_blocks_on(block)
+        )
 
     def _sync_block(self, block: KVCacheBlock) -> None:
-        """Keep an idle block off the free queue iff `_holder` selects it."""
+        """Keep an idle block off the free queue while it holds a live key."""
         if block.ref_cnt != 0 or block.is_null:
             return
         if block.block_id in self._held:
@@ -124,28 +173,6 @@ class SnapshotBlockPool(BlockPool):
                 return b
         return next((b for b in copies if b.ref_cnt), copies[0])
 
-    def apply_key_changes(
-        self,
-        *,
-        newly_live: Iterable[tuple[BlockHashWithGroupId, KVCacheBlock | None]] = (),
-        dead: Iterable[BlockHashWithGroupId] = (),
-    ) -> None:
-        """Select a copy on the first owner and drop it on the last."""
-        holder = self._holder
-        for key, preferred in newly_live:
-            if key in holder:
-                continue
-            if preferred is None or not self.cached_block_hash_to_block.contain(
-                key, preferred.block_id
-            ):
-                preferred = self._replacement_copy(key)
-            if preferred is not None:
-                holder[key] = preferred
-                self._sync_block(preferred)
-        for key in dead:
-            if (old := holder.pop(key, None)) is not None:
-                self._sync_block(old)
-
     def _insert_block_hash(
         self,
         block_hash_with_group_id: BlockHashWithGroupId,
@@ -155,19 +182,23 @@ class SnapshotBlockPool(BlockPool):
         if block.block_hash is None and block.prev_free_block is not None:
             self.free_block_queue.move_to_end(block)
         super()._insert_block_hash(block_hash_with_group_id, block, num_tokens)
-        if self._holder.get(block_hash_with_group_id) is block:
+        logical = self.logical_blocks.get(block_hash_with_group_id)
+        if logical is not None and logical.holder is block:
             self._sync_block(block)
 
     def _take_holds(self, block: KVCacheBlock, released: list[KVCacheBlock]) -> None:
-        holder = self._holder
         for key in self._block_keys(block):
-            cur = holder.get(key)
-            if cur is not None and cur is not block and cur.ref_cnt == 0:
-                holder[key] = block
-                released.append(cur)
+            logical = self.logical_blocks.get(key)
+            if (
+                logical is not None
+                and logical.holder is not block
+                and not logical.holder.ref_cnt
+            ):
+                released.append(logical.holder)
+                logical.holder = block
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
-        if not self._holder and not self._held:
+        if not self.logical_blocks and not self._held:
             super().touch(blocks)
             return
         held = self._held
@@ -188,7 +219,7 @@ class SnapshotBlockPool(BlockPool):
             self._sync_block(block)
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
-        if not self._holder:
+        if not self.logical_blocks:
             super().free_blocks(ordered_blocks)
             return
         blocks = list(ordered_blocks)
@@ -202,7 +233,7 @@ class SnapshotBlockPool(BlockPool):
         blocks: Iterable[KVCacheBlock],
         on_reuse: Callable[[KVCacheBlock], None],
     ) -> None:
-        if not self._holder:
+        if not self.logical_blocks:
             super().unpin_blocks(blocks, on_reuse)
             return
         block_list = list(blocks)
@@ -219,10 +250,10 @@ class SnapshotBlockPool(BlockPool):
         finally:
             self._moving_hashes = False
         # Redirect affected keys in O(1) without rewriting SnapshotNodes.
-        holder = self._holder
         for key in moved_hashes:
-            if holder.get(key) is src_block:
-                holder[key] = dst_block
+            logical = self.logical_blocks.get(key)
+            if logical is not None and logical.holder is src_block:
+                logical.holder = dst_block
         self._sync_block(src_block)
         self._sync_block(dst_block)
         return moved_hashes
@@ -240,24 +271,21 @@ class SnapshotBlockPool(BlockPool):
             self.free_block_queue.prepend_n([block])
         if self._moving_hashes:
             return removed
-        holder = self._holder
         for key in removed:
-            if holder.get(key) is not block:
+            logical = self.logical_blocks.get(key)
+            if logical is None or logical.holder is not block:
                 continue
-            if (
-                other := self._replacement_copy(key, min_tokens=min_tokens)
-            ) is not None:
-                holder[key] = other
+            other = self._replacement_copy(key, min_tokens=min_tokens)
+            if other is not None:
+                logical.holder = other
                 self._sync_block(other)
                 continue
-            del holder[key]
-            if self.snapshot_cache is not None:
-                if promoted_to is not None and self.snapshot_cache.on_key_promoted(
-                    self, key, promoted_to
-                ):
-                    holder.setdefault(promoted_to, block)
-                    continue
-                self.snapshot_cache.on_key_lost(self, key)
+            assert self.snapshot_cache is not None
+            if promoted_to is not None and self.snapshot_cache.on_key_promoted(
+                self, logical, promoted_to
+            ):
+                continue
+            self.snapshot_cache.on_key_lost(self, logical)
         return removed
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
@@ -293,14 +321,14 @@ class SnapshotBlockPool(BlockPool):
         self.free_block_queue.append_n(cached)
 
     def reset_prefix_cache(self) -> bool:
-        if (
-            self.snapshot_cache is not None
-            and self.get_num_free_blocks() == self.num_gpu_blocks - 1
-        ):
+        if self.get_num_free_blocks() != self.num_gpu_blocks - 1:
+            # A rejected reset must preserve the live handles and their holds.
+            return super().reset_prefix_cache()
+        if self.snapshot_cache is not None:
             self.snapshot_cache.clear()
         held = list(self._held.values())
         self._held.clear()
-        self._holder.clear()
+        self.logical_blocks.clear()
         if held:
             self.free_block_queue.prepend_n(held)
         return super().reset_prefix_cache()

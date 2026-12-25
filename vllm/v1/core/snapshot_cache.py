@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
-import weakref
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -19,7 +18,7 @@ from vllm.v1.core.kv_cache_utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
+    from vllm.v1.core.snapshot_block_pool import LogicalBlock, SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 # Limit key moves, list shifts and edge concatenation per unary collapse.
@@ -32,9 +31,9 @@ class SnapshotNode:
     parent: BlockHash | None
     num_tokens: int
     # Only resumable nodes have first_block. A tombstone keeps complete
-    # full-context keys, while a routing fork has neither list.
+    # full-context blocks, while a routing fork has neither list.
     first_block: list[int]
-    keys: list[list[BlockHashWithGroupId]]
+    blocks: list[list[LogicalBlock]]
     completed_prompt: bool = False
     edge_hashes: tuple[BlockHash, ...] = ()
     edges: dict[BlockHash, SnapshotNode] = field(default_factory=dict)
@@ -67,7 +66,7 @@ class SnapshotNode:
         pending = list(self.edges.values())
         while pending:
             child = pending.pop()
-            if child.is_snapshot or (prefix and child.keys):
+            if child.is_snapshot or (prefix and child.blocks):
                 yield child
             else:
                 pending.extend(child.edges.values())
@@ -76,7 +75,7 @@ class SnapshotNode:
         end = (
             cdiv(self.num_tokens, size) if self.is_snapshot else self.num_tokens // size
         )
-        return end - len(self.keys[gid])
+        return end - len(self.blocks[gid])
 
     def inherited_range(self, gid: int, size: int, first_block: int) -> tuple[int, int]:
         """Return the complete blocks still in context."""
@@ -106,11 +105,6 @@ class SnapshotCache:
         self._forks: dict[BlockHash, SnapshotNode] = {}
         self._root_edges: dict[BlockHash, SnapshotNode] = {}
         self.set_radix_alignment(hash_block_size)
-        # A pool-local key can belong to live snapshots or retained prefixes.
-        self._key_to_nodes: dict[
-            tuple[weakref.ref[SnapshotBlockPool], BlockHashWithGroupId],
-            BlockHash | set[BlockHash],
-        ] = {}
         self.max_tokens = 0
         self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
         self.lru: OrderedDict[BlockHash, None] = OrderedDict()
@@ -148,7 +142,7 @@ class SnapshotCache:
             if (parent := self.nodes.get(key)) is not None:
                 return parent
             parent = self._forks[key]
-            if prefix and parent.keys:
+            if prefix and parent.blocks:
                 return parent
             key = parent.parent
         return None
@@ -246,11 +240,11 @@ class SnapshotCache:
 
     def _can_collapse(self, node: SnapshotNode, child: SnapshotNode) -> bool:
         cost = len(node.edge_hashes) + len(child.edge_hashes)
-        if node.keys:
-            if not child.keys:
+        if node.blocks:
+            if not child.blocks:
                 return False
             cost += sum(
-                self._retained_count(node, g) + len(child.keys[g])
+                self._retained_count(node, g) + len(child.blocks[g])
                 for g in self._full_context_gids
             )
         return cost <= _MAX_COLLAPSE_ITEMS
@@ -270,13 +264,12 @@ class SnapshotCache:
         (child,) = node.edges.values()
         if not self._can_collapse(node, child):
             return
-        for gid, keys in enumerate(node.keys):
-            if keys:
-                pool_ref = self.block_pools[gid]._weak_self
-                for k in keys:
-                    self._register_key(pool_ref, k, child.key)
-                    self._unregister_key(pool_ref, k, node.key)
-                child.keys[gid][:0] = keys
+        for gid, blocks in enumerate(node.blocks):
+            if blocks:
+                for block in blocks:
+                    block.add_owner(child.key)
+                    block.remove_owner(node.key)
+                child.blocks[gid][:0] = blocks
         child.edge_hashes = node.edge_hashes + child.edge_hashes
         child.parent = node.parent
         self._parent_edges(node)[node.edge_hashes[0]] = child
@@ -318,49 +311,6 @@ class SnapshotCache:
         )
         return hit
 
-    def _register_key(
-        self,
-        pool_ref: weakref.ref[SnapshotBlockPool],
-        key: BlockHashWithGroupId,
-        snap_key: BlockHash,
-    ) -> bool:
-        scoped = (pool_ref, key)
-        owners = self._key_to_nodes.get(scoped)
-        if owners is None:
-            self._key_to_nodes[scoped] = snap_key
-            return True
-        if isinstance(owners, set):
-            owners.add(snap_key)
-        elif owners != snap_key:
-            self._key_to_nodes[scoped] = {owners, snap_key}
-        return False
-
-    def _unregister_key(
-        self,
-        pool_ref: weakref.ref[SnapshotBlockPool],
-        key: BlockHashWithGroupId,
-        snap_key: BlockHash,
-    ) -> bool:
-        scoped = (pool_ref, key)
-        owners = self._key_to_nodes.get(scoped)
-        if owners is None:
-            return False
-        if isinstance(owners, set):
-            owners.discard(snap_key)
-            if len(owners) == 1:
-                self._key_to_nodes[scoped] = next(iter(owners))
-            return False
-        if owners != snap_key:
-            return False
-        del self._key_to_nodes[scoped]
-        return True
-
-    @staticmethod
-    def _owners(
-        owners: BlockHash | set[BlockHash],
-    ) -> tuple[BlockHash, ...] | set[BlockHash]:
-        return owners if isinstance(owners, set) else (owners,)
-
     def get_snapshot_blocks(
         self,
         node: SnapshotNode | None,
@@ -370,12 +320,10 @@ class SnapshotCache:
         if node is None:
             return 0
         for gid, size in self.block_sizes.items():
-            pool = self.block_pools[gid]
             first = node.first_block[gid]
-            # Fill the missing prefix backwards, resolving each logical key via
-            # its owning pool's holder.
+            # Resolve local holders first, then fill inherited ranges backwards.
             offset = node.key_offset(gid, size)
-            blocks = pool.resolve_keys(node.keys[gid])
+            blocks = [block.holder for block in node.blocks[gid]]
             if offset:
                 blocks[:0] = [null_block] * offset
             ancestor = node
@@ -385,7 +333,7 @@ class SnapshotCache:
                 )
                 assert ancestor is not None
                 start, end = ancestor.inherited_range(gid, size, first)
-                resolved = pool.resolve_keys(ancestor.keys[gid][start:end])
+                resolved = [block.holder for block in ancestor.blocks[gid][start:end]]
                 blocks[offset - len(resolved) : offset] = resolved
                 offset -= len(resolved)
             blocks_by_group[gid] = blocks
@@ -411,7 +359,7 @@ class SnapshotCache:
             self._evict_first[key] = self.lru.pop(key)
 
     def _iter_candidates(self) -> Iterator[BlockHash]:
-        """Yield snapshot keys in baseline eviction order without mutating queues."""
+        """Yield snapshot blocks in baseline eviction order without mutating queues."""
         yield from self._evict_first
         shared: list[BlockHash] = []
         for key in self.lru:
@@ -422,11 +370,11 @@ class SnapshotCache:
         yield from shared
 
     def _retained_count(self, node: SnapshotNode, gid: int) -> int:
-        """A non-resumable parent supplies only complete full-context keys."""
+        """A non-resumable parent supplies only complete full-context blocks."""
         if gid not in self._full_context_gids:
             return 0
         partial = node.is_snapshot and node.num_tokens % self.block_sizes[gid] != 0
-        return max(0, len(node.keys[gid]) - int(partial))
+        return max(0, len(node.blocks[gid]) - int(partial))
 
     def evict(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
         """Evict snapshots until the requesting pool can satisfy the allocation."""
@@ -440,10 +388,10 @@ class SnapshotCache:
             if remaining > 0 and (
                 (queue is self.lru and node.is_branch)
                 or not any(
-                    (block := pool._holder.get(k)) is not None and not block.ref_cnt
-                    for gid, keys in enumerate(node.keys)
+                    not logical.holder.ref_cnt
+                    for gid, blocks in enumerate(node.blocks)
                     if self.block_pools[gid]._weak_self is pool._weak_self
-                    for k in keys
+                    for logical in blocks
                 )
             ):
                 self.lru[key] = None
@@ -465,7 +413,6 @@ class SnapshotCache:
         num_prompt_tokens: int,
         *,
         block_hashes: Sequence[BlockHash],
-        preferred_blocks: Sequence[Sequence[KVCacheBlock]] | None = None,
     ) -> None:
         parent_key = node.parent
         parent = self.nodes[parent_key] if parent_key is not None else None
@@ -477,11 +424,9 @@ class SnapshotCache:
         )
         self.nodes[prefix_hash] = node
         self.max_tokens = max(self.max_tokens, node.num_tokens)
-        for gid, (pool, keys) in enumerate(zip(self.block_pools, node.keys)):
-            pool_ref = pool._weak_self
+        for gid, (pool, blocks) in enumerate(zip(self.block_pools, node.blocks)):
             # The builder starts at the last resumable snapshot. A nearer
             # tombstone already owns the complete prefix through its boundary.
-            skip = 0
             if (
                 gid in self._full_context_gids
                 and owner is not None
@@ -489,19 +434,12 @@ class SnapshotCache:
             ):
                 size = self.block_sizes[gid]
                 skip = max(0, owner.num_tokens // size - node.key_offset(gid, size))
-                del keys[:skip]
-            if keys:
-                prefs = preferred_blocks[gid] if preferred_blocks is not None else None
-                newly_live = [
-                    (k, prefs[i] if prefs is not None else None)
-                    for i, k in enumerate(keys, start=skip)
-                    if self._register_key(pool_ref, k, prefix_hash)
-                ]
-                if newly_live:
-                    pool.apply_key_changes(newly_live=newly_live)
+                del blocks[:skip]
+            for block in blocks:
+                pool.retain(block, prefix_hash)
 
             # Each bounded window holds its overlap independently. This avoids
-            # distributing keys across branches when the parent is evicted.
+            # distributing blocks across branches when the parent is evicted.
             if (
                 parent is not None
                 and gid in self.block_sizes
@@ -511,10 +449,10 @@ class SnapshotCache:
                     gid, self.block_sizes[gid], node.first_block[gid]
                 )
                 if start < end:
-                    inherited = parent.keys[gid][start:end]
-                    for k in inherited:
-                        self._register_key(pool_ref, k, prefix_hash)
-                    keys[:0] = inherited
+                    inherited = parent.blocks[gid][start:end]
+                    for block in inherited:
+                        block.add_owner(prefix_hash)
+                    blocks[:0] = inherited
 
         if node.edges and self._full_context_gids:
             # A late prefix takes ownership of complete blocks its children
@@ -522,12 +460,12 @@ class SnapshotCache:
             for child in node.descendants(prefix=True):
                 for gid in self._full_context_gids:
                     size = self.block_sizes[gid]
-                    keys = child.keys[gid]
+                    blocks = child.blocks[gid]
                     offset = child.key_offset(gid, size)
                     count = node.num_tokens // size - offset
                     if count > 0:
-                        self._release_keys(child.key, gid, keys[:count])
-                        del keys[:count]
+                        self._release_blocks(child.key, gid, blocks[:count])
+                        del blocks[:count]
 
         decode = node.num_tokens > num_prompt_tokens
         if decode:
@@ -549,56 +487,53 @@ class SnapshotCache:
         blocks: list[KVCacheBlock],
     ) -> None:
         pool = self.block_pools[gid]
-        pool_ref = pool._weak_self
-        newly_live = []
         for block in blocks:
-            k = block.block_hash
-            if k is not None and (pool_ref, k) not in self._key_to_nodes:
-                node.keys[gid].append(k)
-                self._register_key(pool_ref, k, node_key)
-                newly_live.append((k, block))
-        if newly_live:
-            pool.apply_key_changes(newly_live=newly_live)
+            key = block.block_hash
+            if key is not None and not pool.is_key_held(key):
+                logical = pool.logical_block(key, block)
+                pool.retain(logical, node_key)
+                node.blocks[gid].append(logical)
 
     def on_key_promoted(
         self,
         pool: SnapshotBlockPool,
-        old_key: BlockHashWithGroupId,
+        logical: LogicalBlock,
         promoted_to: BlockHashWithGroupId,
     ) -> bool:
-        """Redirect append-only full-context keys on partial->full promotion."""
-        gid = get_group_id(old_key)
+        """Rekey an append-only block in place, merging into a live target if needed."""
+        gid = get_group_id(logical.key)
         if gid not in self._full_context_gids:
             return False
-        pool_ref = pool._weak_self
-        owners = self._key_to_nodes.pop((pool_ref, old_key), None)
-        if owners is None:
-            return False
-        for snap_key in self._owners(owners):
-            node = self.nodes.get(snap_key) or self._forks[snap_key]
-            node.keys[gid] = [
-                promoted_to if k == old_key else k for k in node.keys[gid]
-            ]
-            self._register_key(pool_ref, promoted_to, snap_key)
+        del pool.logical_blocks[logical.key]
+        target = pool.logical_blocks.get(promoted_to)
+        if target is None:
+            logical.key = promoted_to
+            pool.logical_blocks[promoted_to] = logical
+        else:
+            owners = logical.owners
+            assert owners is not None
+            for key in owners if isinstance(owners, set) else (owners,):
+                node = self.nodes.get(key) or self._forks[key]
+                group = node.blocks[gid]
+                group[group.index(logical)] = target
+                target.add_owner(key)
+            logical.owners = None
         return True
 
-    def on_key_lost(self, pool: SnapshotBlockPool, key: BlockHashWithGroupId) -> None:
-        """Invalidate snapshots affected by the loss of `key` in `pool`."""
-        pool_ref = pool._weak_self
-        gid = get_group_id(key)
-        if gid not in self.block_sizes:
-            owners = self._key_to_nodes.pop((pool_ref, key), None)
-            if owners is not None:
-                for snap_key in self._owners(owners):
-                    if (node := self.nodes.get(snap_key)) is not None:
-                        node.keys[gid] = [k for k in node.keys[gid] if k != key]
-            return
-        # Pruning can change the owner of another occurrence of this key.
-        while (owners := self._key_to_nodes.get((pool_ref, key))) is not None:
+    def on_key_lost(self, pool: SnapshotBlockPool, logical: LogicalBlock) -> None:
+        """Pruning can change the owner of another occurrence of this block."""
+        gid = get_group_id(logical.key)
+        while (owners := logical.owners) is not None:
             snap_key = next(iter(owners)) if isinstance(owners, set) else owners
             node = self.nodes.get(snap_key) or self._forks[snap_key]
+            if gid not in self.block_sizes:
+                node.blocks[gid].remove(logical)
+                pool.release(logical, snap_key)
+                continue
             keep = self._retained_count(node, gid)
-            if keep and (keep == len(node.keys[gid]) or node.keys[gid][-1] != key):
+            if keep and (
+                keep == len(node.blocks[gid]) or node.blocks[gid][-1] is not logical
+            ):
                 self._invalidate_subtree(node)
             else:
                 self._evict(snap_key)
@@ -626,16 +561,16 @@ class SnapshotCache:
         evicted: set[BlockHash],
         remaining: dict[BlockHash, int],
         copies: dict[BlockHash, SnapshotNode],
-    ) -> Iterator[tuple[int, BlockHashWithGroupId]]:
+    ) -> Iterator[tuple[int, LogicalBlock]]:
         """Simulate pruning and the block order of small unary merges."""
         while True:
             children = remaining.get(node.key, len(node.edges))
-            for gid, keys in enumerate(node.keys):
+            for gid, blocks in enumerate(node.blocks):
                 keep = self._retained_count(node, gid)
                 start = keep if children else 0
-                end = keep if node.key in evicted else len(keys)
+                end = keep if node.key in evicted else len(blocks)
                 for i in range(start, end):
-                    yield gid, keys[i]
+                    yield gid, blocks[i]
             if children:
                 break
             if node.parent is None:
@@ -646,7 +581,7 @@ class SnapshotCache:
             if node.is_snapshot and key not in evicted:
                 return
 
-        if children != 1 or not node.keys:
+        if children != 1 or not node.blocks:
             return
         child = next(
             c
@@ -657,38 +592,40 @@ class SnapshotCache:
         child = copies.get(child.key, child)
         if not self._can_collapse(node, child):
             return
-        groups = child.keys.copy()
+        groups = child.blocks.copy()
         for gid in self._full_context_gids:
             keep = self._retained_count(node, gid)
             if keep:
-                groups[gid] = node.keys[gid][:keep] + groups[gid]
+                groups[gid] = node.blocks[gid][:keep] + groups[gid]
         copies[child.key] = replace(
-            child, keys=groups, edge_hashes=node.edge_hashes + child.edge_hashes
+            child, blocks=groups, edge_hashes=node.edge_hashes + child.edge_hashes
         )
-        copies[node.key] = replace(node, keys=[])
+        copies[node.key] = replace(node, blocks=[])
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview distinct lazy offload candidates without changing ownership."""
         evicted: set[BlockHash] = set()
         remaining: dict[BlockHash, int] = {}
         copies: dict[BlockHash, SnapshotNode] = {}
-        released: dict[BlockHashWithGroupId, int] = {}
-        dead: set[BlockHashWithGroupId] = set()
+        released: dict[LogicalBlock, int] = {}
+        dead: set[LogicalBlock] = set()
         yielded = 0
         for key in islice(self._iter_candidates(), limit):
             node = copies.get(key, self.nodes[key])
-            for gid, k in self._preview_releases(node, evicted, remaining, copies):
+            for gid, logical in self._preview_releases(
+                node, evicted, remaining, copies
+            ):
                 gpool = self.block_pools[gid]
-                owners = self._key_to_nodes[(gpool._weak_self, k)]
+                owners = logical.owners
                 if isinstance(owners, set):
-                    released[k] = released.get(k, 0) + 1
-                    if released[k] < len(owners):
+                    released[logical] = released.get(logical, 0) + 1
+                    if released[logical] < len(owners):
                         continue
-                dead.add(k)
-                blk = gpool._holder.get(k)
-                if blk is None or blk.ref_cnt or blk.block_hash is None:
+                dead.add(logical)
+                blk = logical.holder
+                if blk.ref_cnt or blk.block_hash is None:
                     continue
-                if all(bk in dead for bk in gpool.live_keys_on_block(blk)):
+                if all(bk in dead for bk in gpool.live_blocks_on(blk)):
                     yield blk
                     yielded += 1
                     if yielded >= limit:
@@ -696,13 +633,8 @@ class SnapshotCache:
             evicted.add(key)
 
     def clear(self) -> None:
-        by_pool: dict[weakref.ref[SnapshotBlockPool], list[BlockHashWithGroupId]] = {}
-        for pool_ref, key in list(self._key_to_nodes):
-            by_pool.setdefault(pool_ref, []).append(key)
-        self._key_to_nodes.clear()
-        for pool_ref, keys in by_pool.items():
-            if (pool := pool_ref()) is not None:
-                pool.apply_key_changes(dead=keys)
+        for pool in self.block_pools:
+            pool.clear_logical_blocks()
         self.nodes.clear()
         self.max_tokens = 0
         self._forks.clear()
@@ -717,15 +649,15 @@ class SnapshotCache:
         if not self.nodes:
             self.max_tokens = 0
         if node.edges:
-            for gid, keys in enumerate(node.keys):
+            for gid, blocks in enumerate(node.blocks):
                 keep = self._retained_count(node, gid)
-                if keep < len(keys):
-                    self._release_keys(prefix_hash, gid, keys[keep:])
-                    del keys[keep:]
+                if keep < len(blocks):
+                    self._release_blocks(prefix_hash, gid, blocks[keep:])
+                    del blocks[keep:]
             node.first_block = []
             node.completed_prompt = False
-            if not any(node.keys):
-                node.keys = []
+            if not any(node.blocks):
+                node.blocks = []
             self._forks[prefix_hash] = node
         else:
             parent = self.snapshot_parent(node)
@@ -735,15 +667,13 @@ class SnapshotCache:
         self._prune(node)
 
     def _release_node(self, node: SnapshotNode) -> None:
-        for gid, keys in enumerate(node.keys):
-            if keys:
-                self._release_keys(node.key, gid, keys)
+        for gid, blocks in enumerate(node.blocks):
+            if blocks:
+                self._release_blocks(node.key, gid, blocks)
 
-    def _release_keys(
-        self, owner: BlockHash, gid: int, keys: list[BlockHashWithGroupId]
+    def _release_blocks(
+        self, owner: BlockHash, gid: int, blocks: list[LogicalBlock]
     ) -> None:
         pool = self.block_pools[gid]
-        pool_ref = pool._weak_self
-        dead = [k for k in keys if self._unregister_key(pool_ref, k, owner)]
-        if dead:
-            pool.apply_key_changes(dead=dead)
+        for block in blocks:
+            pool.release(block, owner)

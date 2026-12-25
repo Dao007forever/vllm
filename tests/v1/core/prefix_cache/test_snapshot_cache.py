@@ -7,9 +7,14 @@ from __future__ import annotations
 import weakref
 from dataclasses import dataclass
 
+import pytest
+
+from tests.v1.core.test_prefix_caching import make_request
+from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
+    init_none_hash,
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
@@ -98,9 +103,13 @@ def _insert_blocks(
     *,
     block_hashes: list[BlockHash] | None = None,
 ) -> None:
-    keys_by_group = [
-        [b.block_hash for b in blks if b.block_hash is not None]
-        for blks in blocks_by_group
+    logical = [
+        [
+            pool.logical_block(b.block_hash, b)
+            for b in blocks
+            if b.block_hash is not None
+        ]
+        for pool, blocks in zip(cache.block_pools, blocks_by_group)
     ]
     if block_hashes is None:
         block_hashes = [prefix_hash]
@@ -112,10 +121,9 @@ def _insert_blocks(
         assert len(block_hashes) * cache.hash_block_size == num_tokens
     cache.insert(
         prefix_hash,
-        SnapshotNode(parent, num_tokens, first_block, keys_by_group),
+        SnapshotNode(parent, num_tokens, first_block, logical),
         num_prompt_tokens,
         block_hashes=block_hashes,
-        preferred_blocks=blocks_by_group,
     )
 
 
@@ -263,16 +271,16 @@ def test_radix_index_inherits_across_late_prefix_and_fork_eviction():
     assert cache.find_snapshot_and_prefix([a, b, c], 48, 48, 32) == (b, 48)
     assert set(cache.nodes[a].children) == {b}
     assert cache.nodes[b].children == {c, d}
-    assert cache.nodes[c].keys[0] == [host[c].block_hash]
-    assert cache.nodes[d].keys[0] == [host[d].block_hash]
-    assert cache._key_to_nodes[(hp._weak_self, host[b].block_hash)] == b
+    assert [b.key for b in cache.nodes[c].blocks[0]] == [host[c].block_hash]
+    assert [b.key for b in cache.nodes[d].blocks[0]] == [host[d].block_hash]
+    assert hp.logical_blocks[host[b].block_hash].owners == b
     check_blocks()
 
     cache._evict(b)
-    assert cache._key_to_nodes[(hp._weak_self, host[b].block_hash)] == b
+    assert hp.logical_blocks[host[b].block_hash].owners == b
     assert not gp.is_key_held(gpu[b].block_hash)
-    assert cache.nodes[c].keys[0] == [host[c].block_hash]
-    assert cache.nodes[d].keys[0] == [host[d].block_hash]
+    assert [b.key for b in cache.nodes[c].blocks[0]] == [host[c].block_hash]
+    assert [b.key for b in cache.nodes[d].blocks[0]] == [host[d].block_hash]
     assert cache.nodes[a].children == {c, d}
     assert cache.find_snapshot([a, b], 32, 16) == a
     check_blocks()
@@ -321,11 +329,11 @@ def test_tombstone_keeps_only_complete_prefix_across_new_branches():
         )
 
     assert cache.find_snapshot([a, b, c], 48, 16) is None
-    assert cache._key_to_nodes[hp._weak_self, full.block_hash] == c
+    assert hp.logical_blocks[full.block_hash].owners == c
     for node in cache.nodes.values():
         out: list[list[KVCacheBlock]] = [[], []]
         cache.get_snapshot_blocks(node, out, hp.null_block)
-        assert len(node.keys[0]) == 1 and out[0][0] is full
+        assert len(node.blocks[0]) == 1 and out[0][0] is full
     hp.evict_blocks({full.block_id})
     assert not cache.nodes and not cache._forks
     assert not hp._held and not gp._held
@@ -357,7 +365,7 @@ def test_prefix_owner_pruned_after_last_child():
     cache._evict(path[n - 1])
     cache._evict(path[n])
     leaf = cache.nodes[path[-1]]
-    assert len(leaf.keys[0]) <= 2
+    assert len(leaf.blocks[0]) <= 2
     assert cache.find_snapshot(path, 16 * (n + 1), 16) is None
     out: list[list[KVCacheBlock]] = [[], []]
     cache.get_snapshot_blocks(leaf, out, hp.null_block)
@@ -368,7 +376,8 @@ def test_prefix_owner_pruned_after_last_child():
     assert len(hp._held) == n + 2
     cache._evict(path[-1])
     assert not hp._held and not gp._held
-    assert not cache._forks and not cache._root_edges and not cache._key_to_nodes
+    assert not cache._forks and not cache._root_edges
+    assert not hp.logical_blocks and not gp.logical_blocks
 
 
 def test_radix_index_walks_deep_forks_iteratively():
@@ -425,17 +434,21 @@ def test_logical_ownership_cow_redirect_and_pool_isolation():
 
     _insert_blocks(cache, key_s1, None, 16, [0, 0], [[h7], [g7]], 16)
     _insert_blocks(cache, key_s2, None, 16, [0, 0], [[h8], [g7]], 16)
-    s1_keys_before = [list(ks) for ks in cache.nodes[key_s1].keys]
-    s2_keys_before = [list(ks) for ks in cache.nodes[key_s2].keys]
+    s1_keys_before = [list(ks) for ks in cache.nodes[key_s1].blocks]
+    s2_keys_before = [list(ks) for ks in cache.nodes[key_s2].blocks]
+    shared = cache.nodes[key_s1].blocks[1][0]
+    assert shared is cache.nodes[key_s2].blocks[1][0]
+    assert shared.holder is g7
     h7_hash_before = h7.block_hash
     assert h7.block_id in host_pool._held
 
     # Move GPU key from GPU block 7 to GPU block 12 (CoW).
     gpu_pool.move_block_hashes(g7, g12)
+    assert shared.holder is g12
 
     # Both snapshots resolve to GPU block 12 without rewriting their keys.
-    assert cache.nodes[key_s1].keys == s1_keys_before
-    assert cache.nodes[key_s2].keys == s2_keys_before
+    assert cache.nodes[key_s1].blocks == s1_keys_before
+    assert cache.nodes[key_s2].blocks == s2_keys_before
     out1: list[list[KVCacheBlock]] = [[], []]
     out2: list[list[KVCacheBlock]] = [[], []]
     assert (
@@ -451,7 +464,7 @@ def test_logical_ownership_cow_redirect_and_pool_isolation():
     assert h7_hash_before is not None
     assert h7.block_hash == h7_hash_before
     assert h7.block_id in host_pool._held
-    assert host_pool._holder[h7_hash_before] is h7
+    assert host_pool.logical_blocks[h7_hash_before].holder is h7
 
     # Old GPU block 7 becomes reusable only after its active reader releases.
     assert g7.prev_free_block is None and g7.block_id not in gpu_pool._held
@@ -506,5 +519,65 @@ def test_snapshot_bulk_resolution_preserves_unheld_keys_and_order():
     _insert_blocks(cache, a, None, 16, [0, 0], [[held], [state]], 16)
     assert held.block_hash is not None and unheld.block_hash is not None
     keys = [held.block_hash, unheld.block_hash, held.block_hash]
-    assert host.resolve_keys(keys) == [held, unheld, held]
+    handles = [host.logical_block(k) for k in keys]
+    assert [logical.holder for logical in handles] == [held, unheld, held]
+    assert handles[0] is handles[2]
     assert not host.is_key_held(unheld.block_hash)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_partial_promotion_has_one_logical_holder(existing: bool):
+    """A partial owner survives promotion and shares any existing full key."""
+    init_none_hash(sha256)
+    req = make_request("promote", list(range(32)), 16, sha256)
+    a, b = req.block_hashes
+    cache, host, gpu = _make_dual_pool_cache(host_block_size=32)
+    part = _alloc_cached_block(host, a, 0, 16, release_reader=False)
+    state = _alloc_cached_block(gpu, a, 1, 16)
+    _insert_blocks(cache, a, None, 16, [0, 0], [[part], [state]], 16)
+    original = cache.nodes[a].blocks[0][0]
+    old_key = original.key
+    target = original
+    if existing:
+        full = _alloc_cached_block(host, b, 0, 32)
+        state_b = _alloc_cached_block(gpu, b, 1, 32)
+        _insert_blocks(cache, b, a, 32, [0, 1], [[full], [state_b]], 32)
+        target = cache.nodes[b].blocks[0][0]
+        assert target is not original
+
+    host.cache_full_blocks(req, [part], 0, 1, 32, 0)
+    host.free_blocks([part])
+    assert old_key not in host.logical_blocks
+    assert part.block_hash is not None
+    assert host.logical_blocks[part.block_hash] is target
+    assert cache.nodes[a].blocks[0][0] is target
+    if existing:
+        assert original.owners is None
+        assert target.owners == {a, b}
+        assert target.holder is full
+        host.evict_blocks({full.block_id})
+        assert cache.nodes[b].blocks[0][0] is target
+    assert target.holder is part
+    out: list[list[KVCacheBlock]] = [[], []]
+    assert cache.get_snapshot_blocks(cache.nodes[a], out, host.null_block) == 16
+    assert out == [[part], [state]]
+    host.evict_blocks({part.block_id})
+    assert not cache.nodes and not host.logical_blocks and not gpu.logical_blocks
+
+
+def test_rejected_reset_preserves_logical_ownership():
+    cache, host, gpu = _make_dual_pool_cache()
+    key = _make_key("active")
+    block = _alloc_cached_block(host, key, 0, 16, release_reader=False)
+    state = _alloc_cached_block(gpu, key, 1, 16)
+    _insert_blocks(cache, key, None, 16, [0, 0], [[block], [state]], 16)
+    logical = cache.nodes[key].blocks[0][0]
+
+    assert not host.reset_prefix_cache()
+    assert host.logical_blocks[logical.key] is logical
+    host.free_blocks([block])
+    assert block.prev_free_block is None
+    assert host.reset_prefix_cache()
+    assert not cache.nodes and not host.logical_blocks and not gpu.logical_blocks
+    assert logical.owners is None
+    assert state.prev_free_block is not None
