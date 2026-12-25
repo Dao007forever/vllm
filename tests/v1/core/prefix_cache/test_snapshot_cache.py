@@ -127,6 +127,63 @@ def _insert_blocks(
     )
 
 
+def test_finish_request_walks_past_intermediate_chunks_and_preserves_branches():
+    """Chunked prefill and decode snapshots between turns must not stop
+    finish_request from deprioritizing the turn 2 prompts back or non-branch
+    intermediates behind the last two completed turns."""
+    cache, hp, gp = _make_dual_pool_cache(host_blocks=16, gpu_blocks=16)
+
+    # Turn 1: p1(16) -> decode1(32)
+    # Turn 2: chunk2(48) -> p2(64)
+    # Turn 3: chunk3(80) -> p3(96)
+    k_p1, k_d1, k_c2, k_p2, k_c3, k_p3 = (
+        _make_key(n) for n in ("p1", "d1", "c2", "p2", "c3", "p3")
+    )
+    chain_spec = [
+        (k_p1, None, 16, 16),
+        (k_d1, k_p1, 32, 16),  # decode snapshot (num_tokens > num_prompt_tokens)
+        (k_c2, k_d1, 48, 64),  # intermediate prefill chunk of turn 2
+        (k_p2, k_c2, 64, 64),
+        (k_c3, k_p2, 80, 96),  # intermediate prefill chunk of turn 3
+        (k_p3, k_c3, 96, 96),
+    ]
+    for idx, (key, parent, tok, prompt_tok) in enumerate(chain_spec):
+        h = _alloc_cached_block(hp, key, 0, tok)
+        g = _alloc_cached_block(gp, key, 1, tok)
+        _insert_blocks(cache, key, parent, tok, [0, idx], [[h], [g]], prompt_tok)
+
+    cache.finish_request(k_p1)
+    cache.finish_request(k_p2)
+    # Only 2 turns completed so far: p1, c2, p2 remain in LRU.
+    assert k_p1 in cache.lru and k_c2 in cache.lru and k_p2 in cache.lru
+    assert k_d1 in cache._evict_first
+
+    # Turn 3 completes: walk crosses c3, p2 (1), c2, d1, p1 (2).
+    # p1 and non-branch intermediate c2 move to _evict_first; p2, c3, p3 stay in LRU.
+    cache.finish_request(k_p3)
+    assert k_p1 in cache._evict_first
+    assert k_c2 in cache._evict_first
+    assert k_p2 in cache.lru and k_c3 in cache.lru and k_p3 in cache.lru
+
+    # Branch protection: if a completed prompt has >2 children, keep it in LRU.
+    k_b1, k_b2 = _make_key("b1"), _make_key("b2")
+    for bk in (k_b1, k_b2):
+        hb = _alloc_cached_block(hp, bk, 0, 80)
+        gb = _alloc_cached_block(gp, bk, 1, 80)
+        _insert_blocks(cache, bk, k_p2, 80, [0, 4], [[hb], [gb]], 80)
+    k_p4 = _make_key("p4")
+    h4 = _alloc_cached_block(hp, k_p4, 0, 112)
+    g4 = _alloc_cached_block(gp, k_p4, 1, 112)
+    _insert_blocks(cache, k_p4, k_p3, 112, [0, 6], [[h4], [g4]], 112)
+    cache.finish_request(k_p4)
+    # p2 now has 3 children (c3, b1, b2), so it stays protected in LRU.
+    assert k_p2 in cache.lru
+
+    cache.clear()
+    assert hp.reset_prefix_cache()
+    assert gp.reset_prefix_cache()
+
+
 def test_radix_index_matches_backward_scan():
     """Routing forks count toward shared prefixes but never produce hits."""
     import hashlib
