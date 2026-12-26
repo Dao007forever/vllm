@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Focused unit tests for SnapshotCache logical block ownership."""
+"""Focused unit tests for SnapshotCache ownership and eviction."""
 
 from __future__ import annotations
 
@@ -100,6 +100,8 @@ def _insert_blocks(
     first_block: list[int],
     blocks_by_group: list[list[KVCacheBlock]],
     num_prompt_tokens: int,
+    *,
+    block_hashes: list[BlockHash] | None = None,
 ) -> None:
     logical = [
         [
@@ -109,11 +111,104 @@ def _insert_blocks(
         ]
         for pool, blocks in zip(cache.block_pools, blocks_by_group)
     ]
+    if block_hashes is None:
+        block_hashes = [prefix_hash]
+        ancestor = parent
+        while ancestor is not None:
+            node = cache.nodes[ancestor]
+            block_hashes.insert(0, ancestor)
+            ancestor = node.parent
+        assert len(block_hashes) * cache.hash_block_size == num_tokens
     cache.insert(
         prefix_hash,
         SnapshotNode(parent, num_tokens, first_block, logical),
         num_prompt_tokens,
+        block_hashes=block_hashes,
     )
+
+
+def test_tombstone_keeps_only_complete_prefix_across_new_branches():
+    cache, hp, gp = _make_dual_pool_cache(host_block_size=32)
+    a, b, c = (_make_key(k) for k in "abc")
+    full = _alloc_cached_block(hp, b, 0, 32)
+    partial = _alloc_cached_block(hp, c, 0, 48)
+    state = _alloc_cached_block(gp, c, 1, 48)
+    _insert_blocks(
+        cache,
+        c,
+        None,
+        48,
+        [0, 2],
+        [[full, partial], [state]],
+        48,
+        block_hashes=[a, b, c],
+    )
+
+    for label in ("d", "e", "f"):
+        if label == "f":
+            cache._evict(c)
+            assert not hp.is_key_held(partial.block_hash)
+            assert not gp.is_key_held(state.block_hash)
+        key = _make_key(label)
+        path = [a, b, c, key]
+        parent = cache.find_snapshot(path, 48, 16)
+        tail = _alloc_cached_block(hp, key, 0, 64)
+        window = _alloc_cached_block(gp, key, 1, 64)
+        host = [tail] if parent is not None else [full, tail]
+        _insert_blocks(
+            cache, key, parent, 64, [0, 3], [host, [window]], 64, block_hashes=path
+        )
+
+    assert cache.find_snapshot([a, b, c], 48, 16) is None
+    assert hp.logical_blocks[full.block_hash].owners == c
+    for node in cache.nodes.values():
+        out: list[list[KVCacheBlock]] = [[], []]
+        cache.get_snapshot_blocks(node, out, hp.null_block)
+        assert len(node.blocks[0]) == 1 and out[0][0] is full
+    hp.evict_blocks({full.block_id})
+    assert not cache.nodes and not cache._forks
+    assert not any(hp.hold_counts) and not any(gp.hold_counts)
+
+
+def test_prefix_owner_pruned_after_last_child():
+    """A long prefix stays owned once, including during lazy offload preview."""
+    n = 128
+    cache, hp, gp = _make_dual_pool_cache(host_blocks=n + 3)
+    path = [_make_key(str(i)) for i in range(n + 2)]
+    blocks = [_alloc_cached_block(hp, k, 0, 16 * (i + 1)) for i, k in enumerate(path)]
+    states = [
+        _alloc_cached_block(gp, path[i - 1], 1, 16 * i) for i in (n, n + 1, n + 2)
+    ]
+    parent = None
+    for i, state in zip((n, n + 1, n + 2), states):
+        start = i - 1 if parent is not None else 0
+        _insert_blocks(
+            cache,
+            path[i - 1],
+            parent,
+            i * 16,
+            [0, i - 1],
+            [blocks[start:i], [state]],
+            i * 16,
+            block_hashes=path,
+        )
+        parent = path[i - 1]
+    cache._evict(path[n - 1])
+    cache._evict(path[n])
+    leaf = cache.nodes[path[-1]]
+    assert len(leaf.blocks[0]) <= 2
+    assert cache.find_snapshot(path, 16 * (n + 1), 16) is None
+    out: list[list[KVCacheBlock]] = [[], []]
+    cache.get_snapshot_blocks(leaf, out, hp.null_block)
+    assert out[0] == blocks
+    assert {b.block_id for b in hp.get_offload_candidates(n + 2)} == {
+        b.block_id for b in blocks
+    }
+    assert sum(hp.hold_counts) == n + 2
+    cache._evict(path[-1])
+    assert not any(hp.hold_counts) and not any(gp.hold_counts)
+    assert not cache._forks and not cache._root_edges
+    assert not hp.logical_blocks and not gp.logical_blocks
 
 
 def test_logical_ownership_cow_redirect_and_pool_isolation():
@@ -209,8 +304,8 @@ def test_cow_moves_both_holds_and_only_last_release_returns_block():
     a, b = req.block_hashes
     first = SnapshotNode(None, 16, [0, 0], [[partial_key], []])
     second = SnapshotNode(a, 32, [0, 0], [[full_key], []])
-    cache.insert(a, first, 32)
-    cache.insert(b, second, 32)
+    cache.insert(a, first, 32, block_hashes=[a])
+    cache.insert(b, second, 32, block_hashes=[a, b])
 
     pool.move_block_hashes(src, dst)
     assert not pool.is_held(src)
@@ -243,7 +338,7 @@ def test_partial_snapshot_survives_eviction_of_longer_holder():
         [host.logical_block(partial, full)],
         [gpu.logical_block(state.block_hash)],
     ]
-    cache.insert(key, SnapshotNode(None, 16, [0, 0], blocks), 16)
+    cache.insert(key, SnapshotNode(None, 16, [0, 0], blocks), 16, block_hashes=[key])
     host.free_blocks([full, short])
     assert host.is_held(full) and not host.is_held(short)
 

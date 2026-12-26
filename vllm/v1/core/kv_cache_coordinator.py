@@ -598,10 +598,16 @@ class KVCacheCoordinator(ABC):
             node = self._build_snapshot(hashes, pos, parent, request)
             if node is None:
                 return
-            cache.insert(key, node, request.num_prompt_tokens)
+            cache.insert(
+                key,
+                node,
+                request.num_prompt_tokens,
+                block_hashes=hashes,
+            )
 
         for _, size, gids in cache.optional_context_groups:
-            start = cache.nodes[node.parent].num_tokens if node.parent else 0
+            ancestor = cache.snapshot_parent(node)
+            start = ancestor.num_tokens if ancestor is not None else 0
             for gid in gids:
                 manager = self.single_type_managers[gid]
                 table = manager.req_to_blocks[request.request_id]
