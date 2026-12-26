@@ -71,6 +71,14 @@ class BlockHashToBlockMap:
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
+    def get_all_blocks(self, key: BlockHashWithGroupId) -> list[KVCacheBlock]:
+        """Return all cached blocks for `key` in insertion order."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is not None:
+            return [self._blocks[bid] for bid in dup_ids]
+        block_id = self._cache.get(key)
+        return [] if block_id is None else [self._blocks[block_id]]
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         dup_ids = self._dup_ids.get(key)
@@ -299,7 +307,9 @@ class BlockPool:
                     blk.block_hash_num_tokens is not None
                     and blk.block_hash_num_tokens < num_hash_tokens
                 )
-                removed_hashes = self._remove_cached_block_hashes(blk)
+                removed_hashes = self._remove_cached_block_hashes(
+                    blk, promoted_to=block_hash_with_group_id
+                )
                 self._emit_block_removed_events(removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
@@ -576,7 +586,9 @@ class BlockPool:
             and block.block_hash_num_tokens is not None
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
         ):
-            removed_hashes = self._remove_cached_block_hashes(block)
+            removed_hashes = self._remove_cached_block_hashes(
+                block, promoted_to=block_hash_with_group_id
+            )
             self._emit_block_removed_events(removed_hashes)
         self._insert_block_hash(
             block_hash_with_group_id,
@@ -659,7 +671,12 @@ class BlockPool:
     def _remove_cached_block_hashes(
         self,
         block: KVCacheBlock,
+        promoted_to: BlockHashWithGroupId | None = None,
     ) -> list[BlockHashWithGroupId]:
+        return self._detach_block_hashes(block)
+
+    def _detach_block_hashes(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
+        """Remove index entries without invalidating snapshots during a move."""
         # A block only has secondary hashes alongside a primary one.
         if block.block_hash is None:
             return []
@@ -728,7 +745,7 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
-        moved_hashes = self._remove_cached_block_hashes(src_block)
+        moved_hashes = self._detach_block_hashes(src_block)
         for block_hash in moved_hashes:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
@@ -763,7 +780,7 @@ class BlockPool:
                 for block in ret:
                     if self.use_block_based_apc or block.block_hash is not None:
                         self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == block.cache_ref_cnt == 0
+                    assert block.ref_cnt == 0 and not self.is_held(block)
                     block.ref_cnt = 1
                     self.metrics_collector.on_block_allocated(block)
             else:
@@ -771,11 +788,11 @@ class BlockPool:
                     # Most blocks were never cached, so skip the call when possible.
                     if block.block_hash is not None:
                         self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == block.cache_ref_cnt == 0
+                    assert block.ref_cnt == 0 and not self.is_held(block)
                     block.ref_cnt = 1
         else:
             for block in ret:
-                assert block.ref_cnt == block.cache_ref_cnt == 0
+                assert block.ref_cnt == 0 and not self.is_held(block)
                 block.ref_cnt = 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
@@ -810,7 +827,7 @@ class BlockPool:
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
                 self._num_free_blocks += 1
-                if not block.cache_ref_cnt:
+                if not self.is_held(block):
                     released.append(block)
         self.free_block_queue.append_n(released)
 
@@ -825,7 +842,7 @@ class BlockPool:
         for block in blocks:
             if block.pool is None or block.pool() is not self:
                 continue
-            if block.total_ref_cnt == 0 and block.prev_free_block is not None:
+            if block.ref_cnt == 0 and block.prev_free_block is not None:
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
@@ -867,27 +884,18 @@ class BlockPool:
                 continue
             if block.ref_cnt == 0:
                 self._num_free_blocks -= 1
-                if not block.cache_ref_cnt:
-                    self.free_block_queue.remove(block)
+                if not self.is_held(block):
+                    self._touch_free_block(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
 
-    def retain_cache_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
-        """Keep snapshot blocks off the free queue without pinning capacity."""
-        for block in blocks:
-            if block.prev_free_block is not None:
-                self.free_block_queue.remove(block)
-            block.cache_ref_cnt += 1
+    def is_held(self, block: KVCacheBlock) -> bool:
+        """Whether a snapshot keeps this block off the free queue when idle."""
+        return False
 
-    def release_cache_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
-        """Return idle blocks to the free queue after the last snapshot."""
-        for block in blocks:
-            assert block.cache_ref_cnt > 0
-            block.cache_ref_cnt -= 1
-            # Copied or invalidated blocks already lost their hashes.
-            if block.total_ref_cnt == 0 and block.block_hash is not None:
-                self.free_block_queue.append(block)
+    def _touch_free_block(self, block: KVCacheBlock) -> None:
+        self.free_block_queue.remove(block)
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""
@@ -918,7 +926,7 @@ class BlockPool:
             if block.ref_cnt:
                 continue
             self._num_free_blocks += 1
-            if block.cache_ref_cnt:
+            if self.is_held(block):
                 continue
             if (block.block_hash is not None and self.enable_caching) or (
                 snapshots and block.block_id in self._reuse_watchers
