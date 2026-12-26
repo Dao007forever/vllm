@@ -6,14 +6,19 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from itertools import chain, islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    BlockHashWithGroupId,
+    KVCacheBlock,
+    get_group_id,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
+    from vllm.v1.core.snapshot_block_pool import LogicalBlock, SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 
@@ -24,7 +29,7 @@ class SnapshotNode:
     # Each group needs blocks from first_block onwards. Only the suffix
     # beyond the parent's complete blocks is stored here.
     first_block: list[int]
-    blocks: list[list[KVCacheBlock]]
+    blocks: list[list[LogicalBlock]]
     children: set[BlockHash] = field(default_factory=set)
     completed_prompt: bool = False
 
@@ -52,7 +57,9 @@ class SnapshotCache:
         block_pools: list[BlockPool],
     ) -> None:
         self.hash_block_size = hash_block_size
-        self.block_pools = block_pools
+        self.block_pools: list[SnapshotBlockPool] = cast(
+            list["SnapshotBlockPool"], block_pools
+        )
         self.nodes: dict[BlockHash, SnapshotNode] = {}
         self.max_tokens = 0
         self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
@@ -68,6 +75,13 @@ class SnapshotCache:
         self.block_sizes = {
             i: g.block_size for g in self.fixed_context_groups for i in g.group_ids
         }
+
+        self._full_context_gids = frozenset(
+            i
+            for g in self.fixed_context_groups
+            if g.manager_cls.requires_full_context
+            for i in g.group_ids
+        )
 
     def find_snapshot(
         self,
@@ -100,14 +114,14 @@ class SnapshotCache:
             # Fill the missing prefix backwards, leaving nulls before the window.
             offset = cdiv(node.num_tokens, size) - len(node.blocks[gid])
             blocks = [null_block] * offset
-            blocks.extend(node.blocks[gid])
+            blocks.extend(b.holder for b in node.blocks[gid])
             ancestor = node
             while offset > first:
                 assert ancestor.parent is not None
                 ancestor = self.nodes[ancestor.parent]
                 start, end = ancestor.inherited_range(gid, size, first)
                 inherited = ancestor.blocks[gid][start:end]
-                blocks[offset - len(inherited) : offset] = inherited
+                blocks[offset - len(inherited) : offset] = [b.holder for b in inherited]
                 offset -= len(inherited)
             blocks_by_group[gid] = blocks
         return node.num_tokens
@@ -147,7 +161,8 @@ class SnapshotCache:
             node = self.nodes[key]
             defer_shared = first_pass and queue is self.lru and len(node.children) > 1
             if defer_shared or all(
-                b.ref_cnt or (first_pass and b.pool is not pool._weak_self)
+                b.holder.ref_cnt
+                or (first_pass and b.holder.pool is not pool._weak_self)
                 for b in chain.from_iterable(node.blocks)
             ):
                 self.lru[key] = None
@@ -167,7 +182,8 @@ class SnapshotCache:
         self.nodes[prefix_hash] = node
         self.max_tokens = max(self.max_tokens, node.num_tokens)
         for pool, blocks in zip(self.block_pools, node.blocks):
-            pool.retain_cache_blocks(blocks)
+            for block in blocks:
+                pool.retain(block, prefix_hash)
 
         decode = node.num_tokens > num_prompt_tokens
         if decode:
@@ -185,20 +201,78 @@ class SnapshotCache:
             self._deprioritize(node.parent)
 
     def add_optional_blocks(
-        self, node: SnapshotNode, gid: int, blocks: list[KVCacheBlock]
+        self,
+        node: SnapshotNode,
+        node_key: BlockHash,
+        gid: int,
+        blocks: list[KVCacheBlock],
     ) -> None:
-        held = {b.block_hash for b in node.blocks[gid]}
+        pool = self.block_pools[gid]
         for block in blocks:
-            if (
-                block.block_hash is not None
-                and not block.cache_ref_cnt
-                and block.block_hash not in held
-            ):
-                node.blocks[gid].append(block)
-                self.block_pools[gid].retain_cache_blocks((block,))
+            key = block.block_hash
+            if key is not None and not pool.is_key_held(key):
+                logical = pool.logical_block(key, block)
+                pool.retain(logical, node_key)
+                node.blocks[gid].append(logical)
+
+    def on_key_promoted(
+        self,
+        pool: SnapshotBlockPool,
+        logical: LogicalBlock,
+        promoted_to: BlockHashWithGroupId,
+    ) -> bool:
+        """Rekey an append-only block in place, merging into a live target if needed."""
+        gid = get_group_id(logical.key)
+        if gid not in self._full_context_gids:
+            return False
+        target = pool.logical_blocks.get(promoted_to)
+        if target is None:
+            del pool.logical_blocks[logical.key]
+            logical.key = promoted_to
+            pool.logical_blocks[promoted_to] = logical
+        else:
+            owners = logical.owners
+            assert owners is not None
+            for key in owners if isinstance(owners, set) else (owners,):
+                node = self.nodes[key]
+                group = node.blocks[gid]
+                group[group.index(logical)] = target
+                target.add_owner(key)
+            pool.drop_logical_block(logical)
+        return True
+
+    def on_key_lost(self, pool: SnapshotBlockPool, logical: LogicalBlock) -> None:
+        """Evict dependents until no child inherits the lost key."""
+        gid = get_group_id(logical.key)
+        while (owners := logical.owners) is not None:
+            snap_key = next(iter(owners)) if isinstance(owners, set) else owners
+            node = self.nodes[snap_key]
+            if gid not in self.block_sizes:
+                node.blocks[gid].remove(logical)
+                pool.release(logical, snap_key)
+                continue
+            self._evict(snap_key)
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
-        """Preview lazy offload candidates without changing snapshot ownership."""
+        """A physical block is reclaimable only after its last key is released."""
+        released: dict[LogicalBlock, int] = {}
+        released_keys: dict[int, int] = {}
+        for logical in self._preview_releases(limit):
+            owners = logical.owners
+            if isinstance(owners, set):
+                released[logical] = released.get(logical, 0) + 1
+                if released[logical] < len(owners):
+                    continue
+            blk = logical.holder
+            if blk.ref_cnt or blk.block_hash is None:
+                continue
+            pool = self.block_pools[get_group_id(logical.key)]
+            ident = id(blk)
+            released_keys[ident] = released_keys.get(ident, 0) + 1
+            if released_keys[ident] == pool.hold_counts[blk.block_id]:
+                yield blk
+
+    def _preview_releases(self, limit: int) -> Iterator[LogicalBlock]:
         shared = []
         successor: dict[BlockHash, BlockHash | None] = {}
         copies: dict[BlockHash, SnapshotNode] = {}
@@ -245,35 +319,16 @@ class SnapshotCache:
         return SnapshotNode(node.parent, node.num_tokens, node.first_block, groups)
 
     def clear(self) -> None:
-        for node in self.nodes.values():
-            for pool, blocks in zip(self.block_pools, node.blocks):
-                pool.release_cache_blocks(blocks)
+        for pool in self.block_pools:
+            pool.clear_logical_blocks()
         self.nodes.clear()
         self.max_tokens = 0
         self.lru.clear()
         self._evict_first.clear()
 
-    def invalidate(self) -> None:
-        """Drop snapshots that lost a required block, directly or by inheritance."""
-        # An invalidated block has lost its hash. IDs are local to each pool.
-        # Parents precede children. Eviction transfers only the blocks a child
-        # needs, so we check inherited blocks when we reach that child.
-        for key in list(self.nodes):
-            node = self.nodes[key]
-            invalid = False
-            for gid, blocks in enumerate(node.blocks):
-                if gid in self.block_sizes:
-                    invalid = invalid or any(b.block_hash is None for b in blocks)
-                elif lost := [b for b in blocks if b.block_hash is None]:
-                    # The next request may refill the missing context.
-                    self.block_pools[gid].release_cache_blocks(lost)
-                    node.blocks[gid] = [b for b in blocks if b.block_hash is not None]
-            if invalid:
-                self.lru.pop(key, None)
-                self._evict_first.pop(key, None)
-                self._evict(key)
-
     def _evict(self, prefix_hash: BlockHash) -> None:
+        self._evict_first.pop(prefix_hash, None)
+        self.lru.pop(prefix_hash, None)
         node = self.nodes.pop(prefix_hash)
         if not self.nodes:
             self.max_tokens = 0
@@ -285,32 +340,31 @@ class SnapshotCache:
                 # The surviving continuations still share this prefix.
                 self.touch(node.parent)
 
-        groups = self.block_sizes if node.children else range(len(node.blocks))
-        while node.children:
-            child = self.nodes[node.children.pop()]
+        for child_key in node.children:
+            child = self.nodes[child_key]
             child.parent = node.parent
-            self._transfer_blocks(node, child)
-        for gid in groups:
-            self.block_pools[gid].release_cache_blocks(node.blocks[gid])
+            self._transfer_blocks(node, child, child_key)
+        for pool, blocks in zip(self.block_pools, node.blocks):
+            for block in blocks:
+                pool.release(block, prefix_hash)
 
-    def _transfer_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
-        """The last child takes over the parent's references. Others need their own."""
+    def _transfer_blocks(
+        self,
+        parent: SnapshotNode,
+        child: SnapshotNode,
+        child_key: BlockHash | None = None,
+    ) -> None:
+        """Transfer inherited ranges to a live child or a private preview copy."""
         for gid, blocks in enumerate(parent.blocks):
             start, end = parent.inherited_range(
                 gid, self.block_sizes.get(gid), child.first_block[gid]
             )
             if start == end:
                 continue
-            if parent.children:
-                inherited = blocks[start:end]
-                self.block_pools[gid].retain_cache_blocks(inherited)
-            elif start == 0:
-                # Avoid copying a growing prefix down a chain of evictions.
-                inherited = blocks
-                parent.blocks[gid] = blocks[end:]
-                del blocks[end:]
-            else:
-                inherited = blocks[start:end]
+            inherited = blocks[start:end]
+            if child_key is None:
                 del blocks[start:end]
-            inherited.extend(child.blocks[gid])
-            child.blocks[gid] = inherited
+            else:
+                for block in inherited:
+                    block.add_owner(child_key)
+            child.blocks[gid][:0] = inherited

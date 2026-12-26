@@ -163,8 +163,6 @@ class KVCacheBlock:
     block_id: int
     # References from requests and transfers pin the block.
     ref_cnt: int = 0
-    # Snapshots may retain a block after its last reader releases it.
-    cache_ref_cnt: int = field(default=0, kw_only=True, compare=False)
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
         default=None, repr=False, compare=False, kw_only=True
@@ -183,11 +181,6 @@ class KVCacheBlock:
 
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
-
-    @property
-    def total_ref_cnt(self) -> int:
-        """References held by readers and snapshots."""
-        return self.ref_cnt + self.cache_ref_cnt
 
     def set_block_hash(
         self,
