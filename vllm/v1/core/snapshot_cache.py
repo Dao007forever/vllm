@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, cast
@@ -416,6 +416,7 @@ class SnapshotCache:
         node: SnapshotNode,
         owners: set[BlockHash],
         count: int,
+        remaining: Mapping[BlockHash, int] | None,
     ) -> bool:
         """Evict older overlapping windows before sacrificing a resumable tip."""
         if count > _MAX_WINDOW_COALESCE_HOPS + 1:
@@ -426,17 +427,29 @@ class SnapshotCache:
             node = next(iter(node.edges.values()))
             if node.key not in owners:
                 return False
-        return bool(node.edges)
+        return bool(
+            node.edges
+            if remaining is None
+            else remaining.get(node.key, len(node.edges))
+        )
 
     def _reclaim_tier_in_pool(
         self,
         snap_key: BlockHash,
         node: SnapshotNode,
         pool: SnapshotBlockPool,
+        *,
+        remaining: Mapping[BlockHash, int] | None = None,
+        released: Mapping[LogicalBlock, int] | None = None,
+        released_keys: Mapping[int, int] | None = None,
     ) -> int:
         """Prefer reclaiming a block, then dropping a shared or retained key."""
         pool_ref = pool._weak_self
-        has_children = bool(node.edges)
+        has_children = (
+            bool(node.edges)
+            if remaining is None
+            else bool(remaining.get(snap_key, len(node.edges)))
+        )
         tier = 0
         candidate_keys: dict[int, int] = {}
 
@@ -453,12 +466,12 @@ class SnapshotCache:
                     continue
                 owners = logical.owners
                 if isinstance(owners, set):
-                    count = len(owners)
+                    count = len(owners) - (released.get(logical, 0) if released else 0)
                     if count > 1:
                         if (
                             has_children
                             and gid not in self._full_context_gids
-                            and self._unblocks_window(node, owners, count)
+                            and self._unblocks_window(node, owners, count, remaining)
                         ):
                             return 3
                         tier = 2
@@ -466,7 +479,8 @@ class SnapshotCache:
                 # Count only keys losing their last owner in this eviction.
                 ident = id(blk)
                 candidate_keys[ident] = candidate_keys.get(ident, 0) + 1
-                if candidate_keys[ident] == pool.hold_counts[blk.block_id]:
+                prior = released_keys.get(ident, 0) if released_keys else 0
+                if prior + candidate_keys[ident] == pool.hold_counts[blk.block_id]:
                     return 3
                 tier = 2
         return tier
@@ -475,6 +489,10 @@ class SnapshotCache:
         self,
         pool: SnapshotBlockPool,
         candidates: Iterator[BlockHash],
+        *,
+        remaining: Mapping[BlockHash, int] | None = None,
+        released: Mapping[LogicalBlock, int] | None = None,
+        released_keys: Mapping[int, int] | None = None,
     ) -> BlockHash | None:
         fallback_tier = 0
         fallback_key: BlockHash | None = None
@@ -482,7 +500,14 @@ class SnapshotCache:
         for skipped, key in enumerate(candidates, start=1):
             if first_overall is None:
                 first_overall = key
-            tier = self._reclaim_tier_in_pool(key, self.nodes[key], pool)
+            tier = self._reclaim_tier_in_pool(
+                key,
+                self.nodes[key],
+                pool,
+                remaining=remaining,
+                released=released,
+                released_keys=released_keys,
+            )
             if tier == 3:
                 return key
             if tier > fallback_tier:
@@ -702,7 +727,9 @@ class SnapshotCache:
         )
         copies[node.key] = replace(node, blocks=[])
 
-    def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
+    def preview_evictions(
+        self, limit: int, pool: SnapshotBlockPool | None = None
+    ) -> Iterator[KVCacheBlock]:
         """Preview distinct lazy offload candidates without changing ownership."""
         evicted: set[BlockHash] = set()
         remaining: dict[BlockHash, int] = {}
@@ -710,7 +737,21 @@ class SnapshotCache:
         released: dict[LogicalBlock, int] = {}
         released_keys: dict[int, int] = {}
         yielded = 0
-        for key in islice(self._iter_candidates(), limit):
+        for _ in range(limit):
+            candidates = (k for k in self._iter_candidates() if k not in evicted)
+            key = (
+                next(candidates, None)
+                if pool is None
+                else self._select_victim(
+                    pool,
+                    candidates,
+                    remaining=remaining,
+                    released=released,
+                    released_keys=released_keys,
+                )
+            )
+            if key is None:
+                return
             node = copies.get(key, self.nodes[key])
             for gid, logical in self._preview_releases(
                 node, evicted, remaining, copies
