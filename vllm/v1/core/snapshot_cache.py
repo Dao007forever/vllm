@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 # Limit key moves, list shifts and edge concatenation per unary collapse.
 _MAX_COLLAPSE_ITEMS = 64
+# Bound ancestor hops in finish_request when skipping intermediate chunks.
+_MAX_TURN_WALK_HOPS = 64
 
 
 @dataclass(slots=True)
@@ -348,14 +350,24 @@ class SnapshotCache:
             return
         node.completed_prompt = True
 
-        # Deprioritize the oldest of three consecutive prompt snapshots.
-        for _ in range(2):
+        # For prompts A → ... → B → ... → C, walk past intermediate prefill
+        # chunks and decode snapshots to deprioritize A and any non-branch
+        # intermediates behind both B and C.
+        completed = 0
+        for _ in range(_MAX_TURN_WALK_HOPS):
             node = self.snapshot_parent(node)
-            if node is None or not node.completed_prompt:
+            if node is None:
                 return
-        # A third live continuation protects the shared prefix.
-        if next(islice(node.descendants(), 2, 3), None) is None:
-            self._deprioritize(node.key)
+            key = node.key
+            if node.completed_prompt:
+                completed += 1
+                if completed == 2:
+                    # A third live continuation protects the shared prefix.
+                    if next(islice(node.descendants(), 2, 3), None) is None:
+                        self._deprioritize(key)
+                    return
+            elif completed == 1 and not node.is_branch:
+                self._deprioritize(key)
 
     def _deprioritize(self, key: BlockHash) -> None:
         if key in self.lru:
