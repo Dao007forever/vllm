@@ -21,26 +21,26 @@ if TYPE_CHECKING:
     from vllm.v1.core.snapshot_block_pool import LogicalBlock, SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
-# Limit key moves and list shifts per unary collapse.
+# Limit key moves, list shifts and edge concatenation per unary collapse.
 _MAX_COLLAPSE_ITEMS = 64
 
 
 @dataclass(slots=True)
 class SnapshotNode:
-    # An evicted parent can still supply complete full-context blocks.
+    # The immediate radix parent may be a routing fork without cached state.
     parent: BlockHash | None
     num_tokens: int
-    # Only resumable nodes have first_block.
+    # Only resumable nodes have first_block. A tombstone keeps complete
+    # full-context blocks, while a routing fork has neither list.
     first_block: list[int]
     blocks: list[list[LogicalBlock]]
     completed_prompt: bool = False
-    prefix_hash: BlockHash | None = None
+    edge_hashes: tuple[BlockHash, ...] = ()
     edges: dict[BlockHash, SnapshotNode] = field(default_factory=dict)
 
     @property
     def key(self) -> BlockHash:
-        assert self.prefix_hash is not None
-        return self.prefix_hash
+        return self.edge_hashes[-1]
 
     @property
     def is_snapshot(self) -> bool:
@@ -58,17 +58,17 @@ class SnapshotNode:
 
     @property
     def children(self) -> set[BlockHash]:
-        """Nearest live descendants across any intervening tombstones."""
+        """Nearest live descendants across any intervening routing forks."""
         return {child.key for child in self.descendants()}
 
-    def descendants(self) -> Iterator[SnapshotNode]:
-        """Stop at the nearest live snapshot on each branch."""
+    def descendants(self, *, prefix: bool = False) -> Iterator[SnapshotNode]:
+        """Stop at the nearest snapshot or, for full context, prefix owner."""
         pending = [iter(self.edges.values())]
         while pending:
             child = next(pending[-1], None)
             if child is None:
                 pending.pop()
-            elif child.is_snapshot:
+            elif child.is_snapshot or (prefix and child.blocks):
                 yield child
             else:
                 pending.append(iter(child.edges.values()))
@@ -106,6 +106,7 @@ class SnapshotCache:
         self.nodes: dict[BlockHash, SnapshotNode] = {}
         self._forks: dict[BlockHash, SnapshotNode] = {}
         self._root_edges: dict[BlockHash, SnapshotNode] = {}
+        self.set_radix_alignment(hash_block_size)
         self.max_tokens = 0
         self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
         self.lru: OrderedDict[BlockHash, None] = OrderedDict()
@@ -127,6 +128,13 @@ class SnapshotCache:
             for i in g.group_ids
         )
 
+    def set_radix_alignment(self, alignment: int) -> None:
+        """Align compressed radix edges to the coordinator's hit granularity."""
+        assert not self.nodes
+        assert alignment > 0 and alignment % self.hash_block_size == 0
+        self.step_tokens = alignment
+        self.edge_step = alignment // self.hash_block_size
+
     def snapshot_parent(
         self, node: SnapshotNode, *, prefix: bool = False
     ) -> SnapshotNode | None:
@@ -146,37 +154,94 @@ class SnapshotCache:
             return self._root_edges
         return (self.nodes.get(node.parent) or self._forks[node.parent]).edges
 
+    def _walk(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_tokens: int,
+        *,
+        parent: SnapshotNode | None = None,
+        hit_limit: int = 0,
+        hit_alignment: int = 0,
+    ) -> tuple[BlockHash | None, SnapshotNode | None, SnapshotNode | None, int]:
+        h = self.hash_block_size
+        step_tok = self.step_tokens
+        step = self.edge_step
+        best: BlockHash | None = None
+        t = parent.num_tokens if parent else 0
+        edges = parent.edges if parent else self._root_edges
+        while t + step_tok <= max_tokens:
+            base_idx = (t + step_tok) // h - 1
+            child = edges.get(block_hashes[base_idx])
+            if child is None:
+                return best, parent, None, t
+            edge_hashes = child.edge_hashes
+            end = child.num_tokens
+            if end <= max_tokens and block_hashes[end // h - 1] == edge_hashes[-1]:
+                parent = child
+                t = end
+                if t <= hit_limit and child.first_block and t % hit_alignment == 0:
+                    best = edge_hashes[-1]
+                edges = child.edges
+                continue
+            limit_idx = min(len(edge_hashes), (max_tokens - t) // step_tok)
+            lo, hi = 1, limit_idx
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if block_hashes[base_idx + mid * step] == edge_hashes[mid]:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            return best, parent, child, t + lo * step_tok
+        return best, parent, None, t
+
     def _attach(
         self, key: BlockHash, node: SnapshotNode, hashes: Sequence[BlockHash]
     ) -> None:
-        node.prefix_hash = key
-        retained = self._forks.pop(key, None)
-        if retained is not None:
-            # Restore the original prefix ownership even if another snapshot
-            # was inserted between this boundary and its parent in the meantime.
-            node.parent = retained.parent
-            node.edges = retained.edges
-            for gid in self._full_context_gids:
-                size = self.block_sizes[gid]
-                complete = node.num_tokens // size - node.key_offset(gid, size)
-                node.blocks[gid][:complete] = (
-                    retained.blocks[gid] if retained.blocks else []
-                )
-        elif self._forks:
-            # The builder starts at the nearest resumable parent. Check the
-            # intervening boundaries for a retained prefix on the same path.
-            start = self.nodes[node.parent].num_tokens if node.parent is not None else 0
-            for pos in range(
-                node.num_tokens - self.hash_block_size, start, -self.hash_block_size
-            ):
-                prefix = hashes[pos // self.hash_block_size - 1]
-                if prefix in self._forks:
-                    node.parent = prefix
-                    break
-        self._parent_edges(node)[key] = node
+        """Extend the path from the snapshot used to build this suffix."""
+        h = self.hash_block_size
+        assert node.num_tokens > 0 and node.num_tokens % self.step_tokens == 0
+        assert key == hashes[node.num_tokens // h - 1]
+        fork = self._forks.pop(key, None)
+        if fork is not None:
+            node.parent = fork.parent
+            node.edge_hashes = fork.edge_hashes
+            node.edges = fork.edges
+            self._parent_edges(node)[node.edge_hashes[0]] = node
+            return
+
+        parent = self.nodes[node.parent] if node.parent is not None else None
+        _, parent, child, matched = self._walk(hashes, node.num_tokens, parent=parent)
+        start = parent.num_tokens if parent else 0
+        node.parent = parent.key if parent else None
+        edges = parent.edges if parent else self._root_edges
+        if child is not None:
+            # Split either at a new snapshot or at a divergence between paths.
+            count = (matched - start) // self.step_tokens
+            branch = (
+                node
+                if matched == node.num_tokens
+                else SnapshotNode(node.parent, matched, [], [])
+            )
+            branch.edge_hashes = child.edge_hashes[:count]
+            edges[branch.edge_hashes[0]] = branch
+            child.edge_hashes = child.edge_hashes[count:]
+            child.parent = branch.key
+            branch.edges[child.edge_hashes[0]] = child
+            if branch is node:
+                return
+            self._forks[branch.key] = branch
+            node.parent = branch.key
+            edges = branch.edges
+            start = matched
+
+        step = self.edge_step
+        node.edge_hashes = tuple(
+            hashes[start // h + step - 1 : node.num_tokens // h : step]
+        )
+        edges[node.edge_hashes[0]] = node
 
     def _can_collapse(self, node: SnapshotNode, child: SnapshotNode) -> bool:
-        cost = 0
+        cost = len(node.edge_hashes) + len(child.edge_hashes)
         if node.blocks:
             if not child.blocks:
                 return False
@@ -190,7 +255,7 @@ class SnapshotCache:
         """Drop dead ancestors iteratively, compact at most one unary edge."""
         while not node.edges:
             self._forks.pop(node.key, None)
-            del self._parent_edges(node)[node.key]
+            del self._parent_edges(node)[node.edge_hashes[0]]
             if node.parent is None or node.parent not in self._forks:
                 return
             node = self._forks[node.parent]
@@ -207,11 +272,34 @@ class SnapshotCache:
                     block.add_owner(child.key)
                     block.remove_owner(node.key)
                 child.blocks[gid][:0] = blocks
-        edges = self._parent_edges(node)
-        del edges[node.key]
+        child.edge_hashes = node.edge_hashes + child.edge_hashes
         child.parent = node.parent
-        edges[child.key] = child
+        self._parent_edges(node)[node.edge_hashes[0]] = child
         del self._forks[node.key]
+
+    def find_snapshot_and_prefix(
+        self,
+        block_hashes: Sequence[BlockHash],
+        hit_limit: int,
+        max_length: int,
+        alignment: int,
+    ) -> tuple[BlockHash | None, int]:
+        """Walk the radix tree for the longest aligned hit up to hit_limit
+        and the deepest shared prefix up to max_length."""
+        if not self._root_edges:
+            return None, 0
+        capped = round_down(
+            min(max_length, len(block_hashes) * self.hash_block_size), self.step_tokens
+        )
+        if capped <= 0:
+            return None, 0
+        best, _, _, matched = self._walk(
+            block_hashes,
+            capped,
+            hit_limit=round_down(min(hit_limit, capped), alignment),
+            hit_alignment=alignment,
+        )
+        return best, matched
 
     def find_snapshot(
         self,
@@ -220,16 +308,10 @@ class SnapshotCache:
         alignment: int,
     ) -> BlockHash | None:
         """Find the longest indexed prefix at an aligned token boundary."""
-        if not self.nodes:
-            return None
-        max_length = min(max_length, self.max_tokens)
-        end = round_down(max_length, alignment) // self.hash_block_size
-        step = alignment // self.hash_block_size
-        for pos in range(end, 0, -step):
-            key = block_hashes[pos - 1]
-            if key in self.nodes:
-                return key
-        return None
+        hit, _ = self.find_snapshot_and_prefix(
+            block_hashes, max_length, max_length, alignment
+        )
+        return hit
 
     def get_snapshot_blocks(
         self,
@@ -375,6 +457,19 @@ class SnapshotCache:
                         block.add_owner(prefix_hash)
                     blocks[:0] = inherited
 
+        if node.edges and self._full_context_gids:
+            # A late prefix takes ownership of complete blocks its children
+            # previously stored in their own suffixes.
+            for child in node.descendants(prefix=True):
+                for gid in self._full_context_gids:
+                    size = self.block_sizes[gid]
+                    blocks = child.blocks[gid]
+                    offset = child.key_offset(gid, size)
+                    count = node.num_tokens // size - offset
+                    if count > 0:
+                        self._release_blocks(child.key, gid, blocks[:count])
+                        del blocks[:count]
+
         decode = node.num_tokens > num_prompt_tokens
         if decode:
             self._evict_first[prefix_hash] = None
@@ -505,7 +600,9 @@ class SnapshotCache:
             keep = self._retained_count(node, gid)
             if keep:
                 groups[gid] = node.blocks[gid][:keep] + groups[gid]
-        copies[child.key] = replace(child, blocks=groups)
+        copies[child.key] = replace(
+            child, blocks=groups, edge_hashes=node.edge_hashes + child.edge_hashes
+        )
         copies[node.key] = replace(node, blocks=[])
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:

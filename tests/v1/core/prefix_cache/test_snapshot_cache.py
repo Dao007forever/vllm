@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Focused unit tests for SnapshotCache ownership and eviction."""
+"""Focused unit tests for SnapshotCache eviction, ranking, and lookup."""
 
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ def _insert_blocks(
         ancestor = parent
         while ancestor is not None:
             node = cache.nodes[ancestor]
-            block_hashes.insert(0, ancestor)
+            block_hashes[:0] = node.edge_hashes
             ancestor = node.parent
         assert len(block_hashes) * cache.hash_block_size == num_tokens
     cache.insert(
@@ -125,6 +125,175 @@ def _insert_blocks(
         num_prompt_tokens,
         block_hashes=block_hashes,
     )
+
+
+def test_radix_index_matches_backward_scan():
+    """Routing forks count toward shared prefixes but never produce hits."""
+    import hashlib
+    import random
+
+    rng = random.Random(73790)
+    cache, hp, gp = _make_dual_pool_cache(host_blocks=256, gpu_blocks=256)
+    block_size = 16
+
+    def make_chain(seed_tokens: list[int]) -> list[BlockHash]:
+        hashes: list[BlockHash] = []
+        acc = b"\x00" * 32
+        for tok in seed_tokens:
+            acc = hashlib.sha256(acc + tok.to_bytes(4, "big")).digest()
+            hashes.append(BlockHash(acc))
+        return hashes
+
+    def ref_backward(hashes: list[BlockHash], max_len: int, align: int):
+        if not cache.nodes:
+            return None
+        cap = min(max_len, cache.max_tokens)
+        end = (cap // align) * align // block_size
+        step = align // block_size
+        for pos in range(end, 0, -step):
+            if (k := hashes[pos - 1]) in cache.nodes:
+                return k
+        return None
+
+    shared_prefix = list(range(1, 21))
+    chain_a = make_chain(shared_prefix + list(range(100, 120)))
+    chain_b = make_chain(shared_prefix + list(range(200, 220)))
+
+    ha = _alloc_cached_block(hp, chain_a[-1], 0, 640)
+    ga = _alloc_cached_block(gp, chain_a[-1], 1, 640)
+    _insert_blocks(
+        cache, chain_a[-1], None, 640, [0, 39], [[ha], [ga]], 640, block_hashes=chain_a
+    )
+    hb = _alloc_cached_block(hp, chain_b[-1], 0, 640)
+    gb = _alloc_cached_block(gp, chain_b[-1], 1, 640)
+    _insert_blocks(
+        cache, chain_b[-1], None, 640, [0, 39], [[hb], [gb]], 640, block_hashes=chain_b
+    )
+
+    split_key = chain_a[19]
+    assert split_key not in cache.nodes
+    assert cache.nodes[chain_a[-1]].parent == split_key
+    assert cache.nodes[chain_b[-1]].parent == split_key
+    assert hp.is_held(ha) and hp.is_held(hb)
+
+    hit, matched = cache.find_snapshot_and_prefix(chain_a, 320, 640, 16)
+    assert hit is None and matched == 640
+    hit2, matched2 = cache.find_snapshot_and_prefix(
+        make_chain(shared_prefix + [999] * 20), 320, 640, 16
+    )
+    assert hit2 is None and matched2 == 320
+
+    # A short query can end inside a compressed edge without a resumable hit.
+    assert cache.find_snapshot_and_prefix(chain_a[:4], 64, 64, 16) == (None, 64)
+
+    cache._evict(chain_b[-1])
+    assert cache.nodes[chain_a[-1]].parent is None
+    assert cache.find_snapshot(chain_a, 640, 16) == chain_a[-1]
+
+    live_chains: list[list[BlockHash]] = [chain_a]
+    for step_i in range(60):
+        base = list(range(1, rng.randint(2, 12)))
+        tail = [rng.randint(1, 4) for _ in range(rng.randint(1, 30))]
+        ch = make_chain(base + tail)
+        live_chains.append(ch)
+        pos_blocks = rng.randint(1, len(ch))
+        key = ch[pos_blocks - 1]
+        if key not in cache.nodes:
+            parent = cache.find_snapshot(ch, (pos_blocks - 1) * block_size, block_size)
+            h_blk = _alloc_cached_block(hp, key, 0, pos_blocks * block_size)
+            g_blk = _alloc_cached_block(gp, key, 1, pos_blocks * block_size)
+            _insert_blocks(
+                cache,
+                key,
+                parent,
+                pos_blocks * block_size,
+                [0, pos_blocks - 1],
+                [[h_blk], [g_blk]],
+                pos_blocks * block_size,
+                block_hashes=ch,
+            )
+        if step_i % 5 == 0 and len(cache.nodes) > 4:
+            victim = rng.choice(list(cache.nodes))
+            cache._evict(victim)
+        for align in (16, 32, 64):
+            q = rng.choice(live_chains)
+            max_len = rng.randint(0, len(q) * block_size)
+            assert cache.find_snapshot(q, max_len, align) == ref_backward(
+                q, max_len, align
+            )
+
+    cache.clear()
+    assert not cache.nodes and not cache._root_edges and not cache._forks
+    assert hp.reset_prefix_cache()
+    assert gp.reset_prefix_cache()
+
+
+def test_radix_index_inherits_across_late_prefix_and_fork_eviction():
+    """Insert a shorter snapshot inside an edge, then promote and evict a fork."""
+    cache, hp, gp = _make_dual_pool_cache()
+    a, b, c, d = (_make_key(x) for x in "abcd")
+    lengths = [(a, 16), (b, 32), (c, 48), (d, 48)]
+    host = {k: _alloc_cached_block(hp, k, 0, n) for k, n in lengths}
+    gpu = {k: _alloc_cached_block(gp, k, 1, n) for k, n in lengths}
+
+    def insert(path: list[BlockHash]):
+        key = path[-1]
+        end = len(path) * 16
+        parent = cache.find_snapshot(path, end - 16, 16)
+        start = cache.nodes[parent].num_tokens // 16 if parent is not None else 0
+        _insert_blocks(
+            cache,
+            key,
+            parent,
+            end,
+            [0, len(path) - 1],
+            [[host[k] for k in path[start:]], [gpu[key]]],
+            end,
+            block_hashes=path,
+        )
+
+    def check_blocks():
+        for key in (c, d):
+            out: list[list[KVCacheBlock]] = [[], []]
+            assert cache.get_snapshot_blocks(cache.nodes[key], out, hp.null_block) == 48
+            assert out[0] == [host[a], host[b], host[key]]
+            assert out[1] == [hp.null_block, hp.null_block, gpu[key]]
+
+    insert([a, b, c])
+    insert([a])
+    insert([a, b, d])
+    assert cache.nodes[a].children == {c, d}
+    assert cache.find_snapshot([a, b], 32, 16) == a
+    check_blocks()
+
+    insert([a, b])
+    # The shared prefix can extend past the last aligned snapshot.
+    assert cache.find_snapshot_and_prefix([a, b, c], 48, 48, 32) == (b, 48)
+    assert set(cache.nodes[a].children) == {b}
+    assert cache.nodes[b].children == {c, d}
+    assert [b.key for b in cache.nodes[c].blocks[0]] == [host[c].block_hash]
+    assert [b.key for b in cache.nodes[d].blocks[0]] == [host[d].block_hash]
+    assert hp.logical_blocks[host[b].block_hash].owners == b
+    check_blocks()
+
+    cache._evict(b)
+    assert hp.logical_blocks[host[b].block_hash].owners == b
+    assert not gp.is_key_held(gpu[b].block_hash)
+    assert [b.key for b in cache.nodes[c].blocks[0]] == [host[c].block_hash]
+    assert [b.key for b in cache.nodes[d].blocks[0]] == [host[d].block_hash]
+    assert cache.nodes[a].children == {c, d}
+    assert cache.find_snapshot([a, b], 32, 16) == a
+    check_blocks()
+    insert([a, b])
+    assert cache.find_snapshot([a, b], 32, 16) == b
+    check_blocks()
+    cache._evict(b)
+    cache._evict(a)
+    check_blocks()
+    hp.evict_blocks({host[b].block_id})
+    assert not cache.nodes
+    assert hp.reset_prefix_cache()
+    assert gp.reset_prefix_cache()
 
 
 def test_tombstone_keeps_only_complete_prefix_across_new_branches():
@@ -209,6 +378,32 @@ def test_prefix_owner_pruned_after_last_child():
     assert not any(hp.hold_counts) and not any(gp.hold_counts)
     assert not cache._forks and not cache._root_edges
     assert not hp.logical_blocks and not gp.logical_blocks
+
+
+def test_radix_index_walks_deep_forks_iteratively():
+    """A long chain of divergences can be traversed without recursion."""
+    cache, hp, gp = _make_dual_pool_cache()
+    depth = 1500
+    hashes = [_make_key(str(i)) for i in range(depth)]
+
+    def insert(path: list[BlockHash]):
+        end = len(path) * 16
+        parent = hashes[0] if len(path) > 1 else None
+        _insert_blocks(
+            cache, path[-1], parent, end, [0, 0], [[], []], end, block_hashes=path
+        )
+
+    insert(hashes[:1])
+    insert(hashes)
+    for i in range(depth - 1, 1, -1):
+        insert(hashes[:i] + [_make_key(f"branch-{i}")])
+    assert len(cache.nodes[hashes[0]].children) == depth - 1
+    assert cache.snapshot_parent(cache.nodes[hashes[-1]]) is cache.nodes[hashes[0]]
+    cache._evict(hashes[0])
+    assert cache.snapshot_parent(cache.nodes[hashes[-1]]) is None
+    cache.clear()
+    assert hp.reset_prefix_cache()
+    assert gp.reset_prefix_cache()
 
 
 def test_logical_ownership_cow_redirect_and_pool_isolation():
