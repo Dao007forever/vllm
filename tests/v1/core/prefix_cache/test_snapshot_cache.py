@@ -92,6 +92,11 @@ def _alloc_cached_block(
     return blk
 
 
+def _drain_free_queue(pool: SnapshotBlockPool) -> list[KVCacheBlock]:
+    n = pool.free_block_queue.num_free_blocks
+    return pool.get_new_blocks(n) if n else []
+
+
 def _insert_blocks(
     cache: SnapshotCache,
     prefix_hash: BlockHash,
@@ -125,6 +130,328 @@ def _insert_blocks(
         num_prompt_tokens,
         block_hashes=block_hashes,
     )
+
+
+def test_pool_aware_eviction_identical_block_ids_across_pools():
+    """Block IDs are pool-local: host block 1 and GPU block 1 are distinct."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=4, gpu_blocks=4)
+    key_a = _make_key("a")
+    key_x = _make_key("x")
+    key_b = _make_key("b")
+
+    h1 = _alloc_cached_block(host_pool, key_a, 0, 16)
+    g1 = _alloc_cached_block(gpu_pool, key_a, 1, 16)
+    # Confirm identical numeric IDs in different pools.
+    assert h1.block_id == g1.block_id == 1
+
+    h3 = _alloc_cached_block(host_pool, key_x, 0, 16)
+    g3 = _alloc_cached_block(gpu_pool, key_x, 1, 16)
+    h2 = _alloc_cached_block(host_pool, key_b, 0, 32)
+    g2 = _alloc_cached_block(gpu_pool, key_b, 1, 32)
+
+    _insert_blocks(cache, key_a, None, 16, [0, 0], [[h1], [g1]], 16)
+    _insert_blocks(cache, key_x, None, 16, [0, 0], [[h3], [g3]], 16)
+    _insert_blocks(cache, key_b, key_a, 32, [0, 1], [[h2], [g2]], 32)
+
+    assert host_pool.free_block_queue.num_free_blocks == 0
+    assert gpu_pool.free_block_queue.num_free_blocks == 0
+
+    # Host allocation skips A (B still needs H1) and evicts X (frees H3 and G3).
+    (taken_host,) = host_pool.get_new_blocks(1)
+    assert taken_host is h3
+    assert set(cache.nodes) == {key_a, key_b}
+    assert list(cache.lru) == [key_a, key_b]
+    assert host_pool.free_block_queue.num_free_blocks == 0
+    assert gpu_pool.free_block_queue.num_free_blocks == 1
+    assert g3.prev_free_block is not None
+
+    # Full drain of host pool: B is evicted to free H2, then A (now leaf) frees H1.
+    taken_more = host_pool.get_new_blocks(2)
+    assert set(b.block_id for b in taken_more) == {h1.block_id, h2.block_id}
+    assert not cache.nodes
+    assert host_pool.get_num_free_blocks() == 0
+    assert gpu_pool.free_block_queue.num_free_blocks == 3
+
+    host_pool.free_blocks([taken_host, *taken_more])
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_pool_aware_eviction_active_reader_and_delayed_host_write():
+    """Active host reader (delayed write) keeps A off host eviction even when
+    its GPU block is idle, without disturbing A's LRU position."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=4, gpu_blocks=4)
+    key_a = _make_key("a")
+    key_x = _make_key("x")
+
+    # A has an active host write (ref_cnt=1) and an idle GPU block (ref_cnt=0).
+    h_a = _alloc_cached_block(host_pool, key_a, 0, 16, release_reader=False)
+    g_a = _alloc_cached_block(gpu_pool, key_a, 1, 16, release_reader=True)
+    h_x = _alloc_cached_block(host_pool, key_x, 0, 16, release_reader=True)
+    g_x = _alloc_cached_block(gpu_pool, key_x, 1, 16, release_reader=True)
+
+    _insert_blocks(cache, key_a, None, 16, [0, 0], [[h_a], [g_a]], 16)
+    _insert_blocks(cache, key_x, None, 16, [0, 0], [[h_x], [g_x]], 16)
+    drain = _drain_free_queue(host_pool)
+
+    # Host allocation skips A (active host reader) and evicts X.
+    (got,) = host_pool.get_new_blocks(1)
+    assert got is h_x
+    assert list(cache.lru) == [key_a]
+    assert h_a.ref_cnt == 1 and h_a.block_hash is not None
+    assert host_pool.is_key_held(h_a.block_hash)
+
+    # Once the delayed write finishes, GPU pressure can reclaim A cleanly.
+    host_pool.free_blocks([h_a])
+    gpu_drain = _drain_free_queue(gpu_pool)
+    (got_gpu,) = gpu_pool.get_new_blocks(1)
+    assert got_gpu is g_a
+    assert not cache.nodes
+
+    host_pool.free_blocks([*drain, got])
+    gpu_pool.free_blocks([*gpu_drain, got_gpu])
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_pool_aware_eviction_multiple_children_min_first_block():
+    """With multiple children, only blocks before the earliest child's
+    `first_block` are released on parent eviction."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=6, gpu_blocks=6)
+    key_p = _make_key("p")
+    key_c1 = _make_key("c1")
+    key_c2 = _make_key("c2")
+    key_x = _make_key("x")
+
+    hp0 = _alloc_cached_block(host_pool, _make_key("p0"), 0, 16)
+    hp1 = _alloc_cached_block(host_pool, key_p, 0, 32)
+    gp = _alloc_cached_block(gpu_pool, key_p, 1, 32)
+
+    # C1 inherits from first_block=1 (needs hp1, not hp0); C2 needs hp0 and hp1.
+    hc1 = _alloc_cached_block(host_pool, key_c1, 0, 48)
+    gc1 = _alloc_cached_block(gpu_pool, key_c1, 1, 48)
+    hc2 = _alloc_cached_block(host_pool, key_c2, 0, 48)
+    gc2 = _alloc_cached_block(gpu_pool, key_c2, 1, 48)
+    hx = _alloc_cached_block(host_pool, key_x, 0, 16)
+    gx = _alloc_cached_block(gpu_pool, key_x, 1, 16)
+
+    _insert_blocks(
+        cache,
+        key_p,
+        None,
+        32,
+        [0, 1],
+        [[hp0, hp1], [gp]],
+        32,
+        block_hashes=[_make_key("p0"), key_p],
+    )
+    _insert_blocks(cache, key_x, None, 16, [0, 0], [[hx], [gx]], 16)
+    _insert_blocks(cache, key_c1, key_p, 48, [1, 2], [[hc1], [gc1]], 48)
+    _insert_blocks(cache, key_c2, key_p, 48, [0, 2], [[hc2], [gc2]], 48)
+
+    assert host_pool.free_block_queue.num_free_blocks == 0
+    # P has 2 children and C2 inherits hp0..hp1, so host pressure evicts X.
+    (got,) = host_pool.get_new_blocks(1)
+    assert got is hx
+    assert {key_p, key_c1, key_c2} == set(cache.nodes)
+
+    host_pool.free_blocks([got])
+    cache.clear()
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_pool_aware_eviction_shared_references_progress_path():
+    """When two snapshots share the only idle block in the requesting pool
+    through one logical key, eviction falls back to the progress path and frees
+    the block on the second eviction."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=3, gpu_blocks=4)
+    key_s1 = _make_key("s1")
+    key_s2 = _make_key("s2")
+
+    h_shared = _alloc_cached_block(host_pool, _make_key("shared"), 0, 16)
+    g1 = _alloc_cached_block(gpu_pool, key_s1, 1, 16)
+    g2 = _alloc_cached_block(gpu_pool, key_s2, 1, 16)
+
+    # Both S1 and S2 own h_shared's logical key (2 snapshot owners).
+    _insert_blocks(cache, key_s1, None, 16, [0, 0], [[h_shared], [g1]], 16)
+    _insert_blocks(cache, key_s2, None, 16, [0, 0], [[h_shared], [g2]], 16)
+    assert h_shared.block_hash is not None
+    owners = host_pool.logical_blocks[h_shared.block_hash].owners
+    assert isinstance(owners, set) and len(owners) == 2
+    assert host_pool.hold_counts[h_shared.block_id] == 1
+    drain = _drain_free_queue(host_pool)
+
+    # Both owners must be evicted to release the one hold.
+    (got,) = host_pool.get_new_blocks(1)
+    assert got is h_shared
+    assert not cache.nodes
+    assert gpu_pool.free_block_queue.num_free_blocks == 3
+
+    host_pool.free_blocks([*drain, got])
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_eviction_skips_partial_and_full_keys_sharing_one_holder():
+    init_none_hash(sha256)
+    req = make_request("two-holds", list(range(32)), 16, sha256)
+    cache, host, _ = _make_dual_pool_cache(host_blocks=3, host_block_size=32)
+    (shared,) = host.get_new_blocks(1)
+    host.cache_full_blocks(req, [shared], 0, 1, 32, 0)
+    partial = host.cache_partial_block(req, shared, 16, 0, 32)
+    assert partial is not None
+    host.free_blocks([shared])
+    a, b = req.block_hashes
+    first = SnapshotNode(None, 16, [0, 0], [[host.logical_block(partial)], []])
+    cache.insert(a, first, 32, block_hashes=[a])
+    _insert_blocks(cache, b, a, 32, [0, 0], [[shared], []], 32)
+    x = _make_key("independent")
+    other = _alloc_cached_block(host, x, 0, 16)
+    _insert_blocks(cache, x, None, 16, [0, 0], [[other], []], 16)
+
+    # Only the independent snapshot can free a block in one eviction.
+    assert list(cache.preview_evictions(1, pool=host)) == [other]
+    assert list(cache.preview_evictions(3, pool=host)) == [other, shared]
+    assert host.get_new_blocks(1) == [other]
+    assert set(cache.nodes) == {a, b}
+
+
+def test_preview_matches_pool_aware_eviction_without_mutating_state():
+    """Lazy offload preview follows pool-aware victim order for both pools and
+    leaves live nodes, queues, recency, and hold counts untouched."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=4, gpu_blocks=4)
+    key_a = _make_key("a")
+    key_x = _make_key("x")
+    key_b = _make_key("b")
+
+    h1 = _alloc_cached_block(host_pool, key_a, 0, 16)
+    g1 = _alloc_cached_block(gpu_pool, key_a, 1, 16)
+    h3 = _alloc_cached_block(host_pool, key_x, 0, 16)
+    g3 = _alloc_cached_block(gpu_pool, key_x, 1, 16)
+    h2 = _alloc_cached_block(host_pool, key_b, 0, 32)
+    g2 = _alloc_cached_block(gpu_pool, key_b, 1, 32)
+
+    _insert_blocks(cache, key_a, None, 16, [0, 0], [[h1], [g1]], 16)
+    _insert_blocks(cache, key_x, None, 16, [0, 0], [[h3], [g3]], 16)
+    _insert_blocks(cache, key_b, key_a, 32, [0, 1], [[h2], [g2]], 32)
+
+    lru_before = list(cache.lru)
+    held_host_before = host_pool.hold_counts.copy()
+    held_gpu_before = gpu_pool.hold_counts.copy()
+
+    host_preview = host_pool.get_offload_candidates(3)
+    assert [b.block_id for b in host_preview] == [h3.block_id, h2.block_id, h1.block_id]
+
+    gpu_preview = gpu_pool.get_offload_candidates(3)
+    assert [b.block_id for b in gpu_preview] == [g1.block_id, g3.block_id, g2.block_id]
+
+    assert list(cache.lru) == lru_before
+    assert host_pool.hold_counts == held_host_before
+    assert gpu_pool.hold_counts == held_gpu_before
+    assert set(cache.nodes[key_a].children) == {key_b}
+    assert host_pool.free_block_queue.num_free_blocks == 0
+    assert gpu_pool.free_block_queue.num_free_blocks == 0
+
+    (ev1,) = host_pool.get_new_blocks(1)
+    assert ev1 is h3
+    (ev2,) = host_pool.get_new_blocks(1)
+    assert ev2 is h2
+    (ev3,) = host_pool.get_new_blocks(1)
+    assert ev3 is h1
+
+    host_pool.free_blocks([ev1, ev2, ev3])
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_preview_is_bounded_and_handles_multi_child_parent():
+    """Preview handles shared parents cleanly and stops within `limit`."""
+    cache, host_pool, gpu_pool = _make_dual_pool_cache(host_blocks=6, gpu_blocks=6)
+    key_p = _make_key("p")
+    key_c1 = _make_key("c1")
+    key_c2 = _make_key("c2")
+
+    hp = _alloc_cached_block(host_pool, key_p, 0, 16)
+    gp = _alloc_cached_block(gpu_pool, key_p, 1, 16)
+    hc1 = _alloc_cached_block(host_pool, key_c1, 0, 32)
+    gc1 = _alloc_cached_block(gpu_pool, key_c1, 1, 32)
+    hc2 = _alloc_cached_block(host_pool, key_c2, 0, 32)
+    gc2 = _alloc_cached_block(gpu_pool, key_c2, 1, 32)
+
+    _insert_blocks(cache, key_p, None, 16, [0, 0], [[hp], [gp]], 16)
+    _insert_blocks(cache, key_c1, key_p, 32, [0, 1], [[hc1], [gc1]], 32)
+    _insert_blocks(cache, key_c2, key_p, 32, [0, 1], [[hc2], [gc2]], 32)
+
+    assert len(list(cache.preview_evictions(2, pool=host_pool))) <= 2
+
+    host_drain = _drain_free_queue(host_pool)
+    candidates = host_pool.get_offload_candidates(3)
+    assert [b.block_id for b in candidates] == [hc1.block_id, hc2.block_id, hp.block_id]
+    assert cache.nodes[key_p].children == {key_c1, key_c2}
+    assert host_pool.is_held(hp)
+
+    host_pool.free_blocks(host_drain)
+    cache.clear()
+    assert host_pool.reset_prefix_cache()
+    assert gpu_pool.reset_prefix_cache()
+
+
+def test_finish_request_walks_past_intermediate_chunks_and_preserves_branches():
+    """Chunked prefill and decode snapshots between turns must not stop
+    finish_request from deprioritizing the turn 2 prompts back or non-branch
+    intermediates behind the last two completed turns."""
+    cache, hp, gp = _make_dual_pool_cache(host_blocks=16, gpu_blocks=16)
+
+    # Turn 1: p1(16) -> decode1(32)
+    # Turn 2: chunk2(48) -> p2(64)
+    # Turn 3: chunk3(80) -> p3(96)
+    k_p1, k_d1, k_c2, k_p2, k_c3, k_p3 = (
+        _make_key(n) for n in ("p1", "d1", "c2", "p2", "c3", "p3")
+    )
+    chain_spec = [
+        (k_p1, None, 16, 16),
+        (k_d1, k_p1, 32, 16),  # decode snapshot (num_tokens > num_prompt_tokens)
+        (k_c2, k_d1, 48, 64),  # intermediate prefill chunk of turn 2
+        (k_p2, k_c2, 64, 64),
+        (k_c3, k_p2, 80, 96),  # intermediate prefill chunk of turn 3
+        (k_p3, k_c3, 96, 96),
+    ]
+    for idx, (key, parent, tok, prompt_tok) in enumerate(chain_spec):
+        h = _alloc_cached_block(hp, key, 0, tok)
+        g = _alloc_cached_block(gp, key, 1, tok)
+        _insert_blocks(cache, key, parent, tok, [0, idx], [[h], [g]], prompt_tok)
+
+    cache.finish_request(k_p1)
+    cache.finish_request(k_p2)
+    # Only 2 turns completed so far: p1, c2, p2 remain in LRU.
+    assert k_p1 in cache.lru and k_c2 in cache.lru and k_p2 in cache.lru
+    assert k_d1 in cache._evict_first
+
+    # Turn 3 completes: walk crosses c3, p2 (1), c2, d1, p1 (2).
+    # p1 and non-branch intermediate c2 move to _evict_first; p2, c3, p3 stay in LRU.
+    cache.finish_request(k_p3)
+    assert k_p1 in cache._evict_first
+    assert k_c2 in cache._evict_first
+    assert k_p2 in cache.lru and k_c3 in cache.lru and k_p3 in cache.lru
+
+    # Branch protection: if a completed prompt has >2 children, keep it in LRU.
+    k_b1, k_b2 = _make_key("b1"), _make_key("b2")
+    for bk in (k_b1, k_b2):
+        hb = _alloc_cached_block(hp, bk, 0, 80)
+        gb = _alloc_cached_block(gp, bk, 1, 80)
+        _insert_blocks(cache, bk, k_p2, 80, [0, 4], [[hb], [gb]], 80)
+    k_p4 = _make_key("p4")
+    h4 = _alloc_cached_block(hp, k_p4, 0, 112)
+    g4 = _alloc_cached_block(gp, k_p4, 1, 112)
+    _insert_blocks(cache, k_p4, k_p3, 112, [0, 6], [[h4], [g4]], 112)
+    cache.finish_request(k_p4)
+    # p2 now has 3 children (c3, b1, b2), so it stays protected in LRU.
+    assert k_p2 in cache.lru
+
+    cache.clear()
+    assert hp.reset_prefix_cache()
+    assert gp.reset_prefix_cache()
 
 
 def test_radix_index_matches_backward_scan():
