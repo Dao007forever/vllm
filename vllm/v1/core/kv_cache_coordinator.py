@@ -265,6 +265,8 @@ class KVCacheCoordinator(ABC):
             self._cache_hit_alignment_tokens = hash_block_size
             for manager in managers:
                 manager.cache_hit_alignment_tokens = hash_block_size
+        if self.snapshot_cache is not None:
+            self.snapshot_cache.set_radix_alignment(self._cache_hit_alignment_tokens)
 
     def get_num_blocks_to_allocate(
         self,
@@ -559,10 +561,20 @@ class KVCacheCoordinator(ABC):
 
     def cache_snapshots(self, request: Request, start: int, end: int) -> None:
         """Index complete boundaries, including delayed host write-backs."""
-        if self.snapshot_cache is not None:
-            step = self._cache_hit_alignment_tokens
-            for pos in range(round_down(start, step) + step, end + 1, step):
-                self._cache_snapshot(request, pos)
+        cache = self.snapshot_cache
+        if cache is None or start >= end:
+            return
+        step = self._cache_hit_alignment_tokens
+        start = round_down(start, step)
+        # Extend a live write boundary and carry the parent across consecutive
+        # inserts so indexing a dense prefix doesn't walk from the root per block.
+        parent = (
+            request.block_hashes[start // self.hash_block_size - 1] if start else None
+        )
+        if parent is not None and parent not in cache.nodes:
+            parent = None
+        for pos in range(start + step, end + 1, step):
+            parent = self._cache_snapshot(request, pos, parent)
 
     def _cache_window(self, request: Request, pos: int) -> None:
         # The last window may include blocks skipped by sparse retention.
@@ -585,8 +597,10 @@ class KVCacheCoordinator(ABC):
         if self.snapshot_cache is not None:
             self._cache_snapshot(request, pos)
 
-    def _cache_snapshot(self, request: Request, pos: int) -> None:
-        """Index the prefix and attach any newly cached optional blocks."""
+    def _cache_snapshot(
+        self, request: Request, pos: int, parent: BlockHash | None = None
+    ) -> BlockHash | None:
+        """Index this boundary and return the nearest live snapshot through it."""
         cache = self.snapshot_cache
         assert cache is not None
         step = self._cache_hit_alignment_tokens
@@ -594,10 +608,11 @@ class KVCacheCoordinator(ABC):
         key = hashes[pos // self.hash_block_size - 1]
         node = cache.nodes.get(key)
         if node is None:
-            parent = cache.find_snapshot(hashes, pos - step, step)
+            if parent is None:
+                parent = cache.find_snapshot(hashes, pos - step, step)
             node = self._build_snapshot(hashes, pos, parent, request)
             if node is None:
-                return
+                return parent
             cache.insert(
                 key,
                 node,
@@ -614,6 +629,7 @@ class KVCacheCoordinator(ABC):
                 cache.add_optional_blocks(
                     node, key, gid, table[start // size : pos // size]
                 )
+        return key
 
     def _build_snapshot(
         self,
@@ -895,20 +911,36 @@ class KVCacheCoordinator(ABC):
                     num_request_tokens,
                     blocks,
                 )
-        key = cache.find_snapshot(block_hashes, limit, alignment)
+        key, matched = cache.find_snapshot_and_prefix(
+            block_hashes, limit, end, alignment
+        )
         node = cache.nodes[key] if key is not None else None
         indexed = node.num_tokens if node else 0
 
         shared = indexed
         if self._detect_shared_prefix and indexed < end:
             full = self.attention_groups[0]
+            # Only skip forward probes where every required full-context block
+            # is guaranteed present in self.block_pool via an indexed snapshot.
+            full_in_fixed = (
+                full in cache.fixed_context_groups
+                and self.single_type_managers[full.group_ids[0]].block_pool
+                is self.block_pool
+            )
+            probe_start = (
+                max(indexed, round_down(matched, max(alignment, full.block_size)))
+                if full_in_fixed
+                else indexed
+            )
             shared = find_shared_prefix(
-                full, self.block_pool, block_hashes, indexed, end, alignment
+                full, self.block_pool, block_hashes, probe_start, end, alignment
             )
             # A sibling can resume inside a retained window without a new index entry.
             boundary = min(shared, limit)
             if boundary > indexed and self.retention_interval is not None:
-                node = self._build_snapshot(block_hashes, boundary, key) or node
+                built = self._build_snapshot(block_hashes, boundary, key)
+                if built is not None:
+                    node = built
 
         hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
         for _, size, gids in cache.optional_context_groups:
