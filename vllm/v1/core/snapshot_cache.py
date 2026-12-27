@@ -20,6 +20,13 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
+# Bound policy work on long conversations, pinned queues and large prefixes.
+_MAX_TURN_HOPS = 64
+_MAX_LOOKAHEAD = 32
+_MAX_BLOCK_CHECKS = 16
+_MAX_WINDOW_HOPS = 8
+
+
 @dataclass(slots=True, eq=False)
 class SnapshotNode:
     key: BlockHash
@@ -93,8 +100,12 @@ class SnapshotCache:
             g for g in groups if not g.manager_cls.can_refill_context
         ]
         self.block_sizes = {i: g.block_size for g in groups for i in g.group_ids}
-        full = (g.group_ids for g in groups if g.manager_cls.requires_full_context)
-        self.full_context_ids = set(chain.from_iterable(full))
+        self.window_ids = {
+            i
+            for g in groups
+            if not g.manager_cls.requires_full_context
+            for i in g.group_ids
+        }
 
     def _walk(
         self,
@@ -222,41 +233,94 @@ class SnapshotCache:
             return
         node.completed_prompt = True
 
-        # For consecutive prompts A → B → C, evict A first. Intermediate
-        # prefill chunks and decode snapshots break the chain.
-        for _ in range(2):
-            node = node.parent
-            if node is None or not node.completed_prompt:
+        # Walk past intermediate chunks, keeping the latest two turns.
+        completed = 0
+        for _ in range(_MAX_TURN_HOPS):
+            node = node.up
+            if node is None or node is self.root:
                 return
-        if not node.is_branch:
-            self._deprioritize(node.key)
+            if not node.first_block:
+                continue
+            if node.completed_prompt:
+                completed += 1
+                if completed == 2:
+                    if not node.is_branch:
+                        self._deprioritize(node.key)
+                    return
+            elif completed == 1 and not node.is_branch:
+                self._deprioritize(node.key)
 
     def _deprioritize(self, key: BlockHash) -> None:
         if key in self.lru:
             self._evict_first[key] = self.lru.pop(key)
 
+    def _expires_in_chain(self, child: SnapshotNode, gid: int, index: int) -> bool:
+        """Can a short run of older windows release this block before the tip?"""
+        for _ in range(_MAX_WINDOW_HOPS):
+            if child.first_block[gid] > index:
+                return True
+            if not child.edges or child.is_branch:
+                return False
+            child = next(iter(child.edges.values()))
+        return False
+
+    def _select_victim(
+        self,
+        pool: SnapshotBlockPool,
+        candidates: Iterator[SnapshotNode],
+        refs: dict[int, int] | None = None,
+    ) -> SnapshotNode:
+        """Prefer an immediate release over dropping a shared reference."""
+        first = fallback = None
+        for node in islice(candidates, _MAX_LOOKAHEAD):
+            if first is None:
+                first = node
+            if node.is_branch:
+                continue
+            child = next(iter(node.edges.values()), None)
+            for gid, blocks in enumerate(node.blocks):
+                if not blocks or self.block_pools[gid] != pool:
+                    continue
+                # The child takes over the inherited interval without freeing it.
+                keep = self._inherited_slice(node, child, gid) if child else slice(0, 0)
+                if child and gid in self.window_ids and keep.start < keep.stop:
+                    # Evict overlapping windows together before losing the latest tip.
+                    oldest = blocks[keep.start]
+                    index = cdiv(node.num_tokens, self.block_sizes[gid]) - len(blocks)
+                    if not oldest.ref_cnt and self._expires_in_chain(
+                        child, gid, index + keep.start
+                    ):
+                        return node
+                # Sample both ends when a long prefix has pinned readers.
+                n = len(blocks)
+                half = _MAX_BLOCK_CHECKS // 2
+                tail = max(keep.stop, n - half)
+                indices = chain(
+                    range(n - 1, tail - 1, -1),
+                    range(keep.start),
+                    range(keep.stop, tail),
+                )
+                for i in islice(indices, _MAX_BLOCK_CHECKS):
+                    block = blocks[i]
+                    if block.ref_cnt:
+                        continue
+                    count = block.cache_ref_cnt
+                    if refs:
+                        count = refs.get(block.block_id, count)
+                    if count == 1:
+                        return node
+                    if fallback is None:
+                        fallback = node
+        # If every sampled block is pinned or inherited, still make progress.
+        assert first is not None
+        return fallback or first
+
     def evict(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
         """Evict snapshots until the requesting pool can satisfy the allocation."""
-        group_ids = {gid for gid, p in enumerate(self.block_pools) if p == pool}
-        # Children inherit full-context blocks, so a parent only releases the others.
-        parent_ids = group_ids - self.full_context_ids
         while pool.free_block_queue.num_free_blocks < num_blocks:
-            for key in chain(self._evict_first, self.lru):
-                node = self.nodes[key]
-                gids = parent_ids if node.edges else group_ids
-                # A block is freed if this snapshot holds the only reference to it.
-                # Others reference contiguous blocks, so check both ends.
-                ends = ((b[0], b[-1]) for gid in gids if (b := node.blocks[gid]))
-                frees_block = any(
-                    b.total_ref_cnt == 1 for b in chain.from_iterable(ends)
-                )
-                # Evict shared prefixes last.
-                if frees_block and not node.is_branch:
-                    break
-            else:
-                # Overlapping snapshots may only free a block together.
-                key = next(iter(self._evict_first or self.lru))
-            self.remove(key)
+            keys = chain(self._evict_first, self.lru)
+            victim = self._select_victim(pool, (self.nodes[k] for k in keys))
+            self.remove(victim.key)
 
     def touch(self, key: BlockHash) -> None:
         """Refresh only the matched snapshot."""
@@ -335,40 +399,63 @@ class SnapshotCache:
         else:
             self._deprioritize(parent.key)
 
-    def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
-        """Preview lazy offload candidates without changing snapshot ownership."""
-        # Snapshots extended with the blocks they would inherit.
-        extended: dict[SnapshotNode, SnapshotNode] = {}
-        shared = []
-        successor: dict[SnapshotNode, SnapshotNode | None] = {}
-        for key in islice(chain(self._evict_first, self.lru), limit):
-            node = self.nodes[key]
-            # Shared prefixes are normally evicted last.
+    def preview_evictions(
+        self, pool: SnapshotBlockPool, limit: int
+    ) -> Iterator[KVCacheBlock]:
+        """Simulate the same victim choices on a bounded slice of the queues."""
+        keys = islice(chain(self._evict_first, self.lru), limit + _MAX_LOOKAHEAD)
+        pending = OrderedDict((k, self.nodes[k]) for k in keys)
+        refs: dict[int, int] = {}
+        removed: set[BlockHash] = set()
+        for _ in range(limit):
+            if not pending:
+                return
+            node = self._select_victim(pool, iter(pending.values()), refs)
             if node.is_branch:
-                shared.append(node)
-                continue
-
-            # Skip children already evicted in this preview.
+                # Do not speculate about transfers to multiple pinned branches.
+                return
+            del pending[node.key]
+            removed.add(node.key)
             child = next(iter(node.edges.values()), None)
-            while child in successor:
-                child = successor[child]
-            successor[node] = child
-            node = extended.get(node, node)
-            if child is None:
-                yield from chain.from_iterable(node.blocks)
+            if child is not None:
+                child = pending.get(child.key, child)
+            inherited_blocks = child.blocks.copy() if child else []
+            for gid, blocks in enumerate(node.blocks):
+                if not blocks:
+                    continue
+                keep = self._inherited_slice(node, child, gid) if child else slice(0, 0)
+                if child is not None:
+                    inherited_blocks[gid] = blocks[keep] + child.blocks[gid]
+                if self.block_pools[gid] != pool:
+                    continue
+                for i in chain(range(keep.start), range(keep.stop, len(blocks))):
+                    block = blocks[i]
+                    if block.ref_cnt:
+                        continue
+                    bid = block.block_id
+                    refs[bid] = refs.get(bid, block.cache_ref_cnt) - 1
+                    if refs[bid] == 0:
+                        yield block
+            if child is not None and child.key in pending:
+                pending[child.key] = replace(child, blocks=inherited_blocks)
+
+            parent = node.parent
+            while parent is not None and parent.key in removed:
+                parent = parent.parent
+            if parent is None or parent.key not in pending:
                 continue
-
-            blocks = extended.get(child, child).blocks.copy()
-            for gid in self.block_sizes:
-                inherited = self._inherited_slice(node, child, gid)
-                blocks[gid] = node.blocks[gid][inherited] + blocks[gid]
-                yield from node.blocks[gid][: inherited.start]
-                yield from node.blocks[gid][inherited.stop :]
-            extended[child] = replace(child, blocks=blocks)
-
-        # A full drain eventually releases the shared prefixes as well.
-        for node in islice(shared, max(0, limit - len(self.nodes))):
-            yield from chain.from_iterable(extended.get(node, node).blocks)
+            # Reconnect the nearest live parent without mutating the radix tree.
+            current = pending[parent.key]
+            edges = {
+                n.key: n
+                for n in islice(current.children(), limit + 2)
+                if n.key != node.key
+            }
+            if child is not None:
+                edges[child.key] = child
+            pending[parent.key] = replace(current, edges=edges)
+            if child is None and edges:
+                pending.move_to_end(parent.key)
 
     def clear(self) -> None:
         for node in self.nodes.values():
@@ -433,7 +520,8 @@ class SnapshotCache:
         """Which of the ancestor's stored blocks the node inherits."""
         size = self.block_sizes[gid]
         offset = cdiv(ancestor.num_tokens, size) - len(ancestor.blocks[gid])
-        start = max(0, node.first_block[gid] - offset)
+        # A later window can start beyond every block this ancestor owns.
+        start = min(len(ancestor.blocks[gid]), max(0, node.first_block[gid] - offset))
         # A partial last block can't be inherited.
         end = max(start, ancestor.num_tokens // size - offset)
         return slice(start, end)
