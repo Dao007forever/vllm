@@ -761,16 +761,20 @@ class KVCacheCoordinator(ABC):
                     num_request_tokens,
                     blocks,
                 )
-        node = cache.find_snapshot(block_hashes, limit)
+        node, matched = cache.find_snapshot_and_prefix(block_hashes, limit, end)
         hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
 
         shared = hit
         if self._detect_shared_prefix and hit < end:
             full = self.attention_groups[0]
             pool = cache.block_pools[full.group_ids[0]]
-            shared = find_shared_prefix(
-                full, pool, block_hashes, hit, end, hit_granularity
-            )
+            # Every complete attention block on the matched path is held.
+            # Probe only beyond it, including any unindexed partial tail.
+            shared = max(hit, round_down(matched, full.block_size))
+            if shared < end:
+                shared = find_shared_prefix(
+                    full, pool, block_hashes, shared, end, hit_granularity
+                )
             # A sibling can resume inside a retained window without a new index entry.
             boundary = min(shared, limit)
             if boundary > hit and self.retention_interval is not None:

@@ -9076,3 +9076,66 @@ def test_deferred_free_caches_decode_window(
     manager.free_blocks(manager.pop_blocks_for_free(request))
     probe = make_request("next", list(range(49)), 16, sha256)
     assert manager.get_computed_blocks(probe)[1] == expected
+
+
+def test_radix_shared_prefix_and_late_branch_snapshot():
+    """A fork can route a hit before and after it holds its own state."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+    prefix = list(range(64))
+    probes = []
+    for token in (70, 71, 72):
+        tokens = prefix + [token] * 48
+        writer = make_request(str(token), tokens, 16, sha256)
+        _run_finished_request(manager, writer, [112])
+        probes.append(make_request("probe", tokens + [0], 16, sha256))
+
+    left = probes[0].block_hashes
+    # A draft limit can shorten the hit within a shared attention prefix.
+    assert cache.find_snapshot_and_prefix(left, 64, 96) == (cache.root, 96)
+    other = make_request("other", prefix + [99] * 48, 16, sha256)
+    assert cache.find_snapshot_and_prefix(other.block_hashes, 112, 112) == (
+        cache.root,
+        64,
+    )
+
+    short = make_request("short", prefix, 16, sha256)
+    _run_finished_request(manager, short, [64])
+    fork = cache.nodes[left[3]]
+    assert cache.find_snapshot_and_prefix(left, 64, 112) == (fork, 112)
+    assert manager.get_computed_blocks(other)[1] == 64
+    cache.remove(fork.key)
+    assert [manager.get_computed_blocks(r)[1] for r in probes] == [112] * 3
+
+    for probe in probes[1:]:
+        cache.remove(probe.block_hashes[6])
+    assert cache.find_snapshot_and_prefix(left, 112, 112) == (cache.nodes[left[6]], 112)
+    cache.remove(left[6])
+    assert cache.find_snapshot_and_prefix(left, 112, 112) == (cache.root, 0)
+
+
+@pytest.mark.parametrize("recache", [False, True])
+def test_streaming_rehash_preserves_snapshot_edges(recache):
+    """A resumed stream can replace the lookahead token and rebuild its hashes."""
+    manager = _make_hybrid_manager(["full", "mamba"], num_hash_lookahead_tokens=1)
+
+    def request(name, lookahead):
+        return make_request(
+            name, list(range(16)) + [lookahead], 16, sha256, num_hash_lookahead_tokens=1
+        )
+
+    session = request("session", 42)
+    _run_finished_request(manager, session, [16])
+    # The scheduler refreshes the same list in place after preemption.
+    session.block_hashes[:] = request("update", 43).block_hashes
+    if recache:
+        _run_finished_request(manager, request("new", 43), [16])
+
+    pool = manager.block_pool
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 1)
+    assert manager.get_computed_blocks(request("old-probe", 42))[1] == 0
+    assert manager.get_computed_blocks(request("new-probe", 43))[1] == (
+        16 if recache else 0
+    )
+    pool.free_blocks(held)

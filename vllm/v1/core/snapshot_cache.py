@@ -23,17 +23,46 @@ if TYPE_CHECKING:
 @dataclass(slots=True, eq=False)
 class SnapshotNode:
     key: BlockHash
-    parent: SnapshotNode | None
+    up: SnapshotNode | None
     num_tokens: int
     # Each group needs blocks from first_block onwards. Only the suffix
     # beyond the parent's complete blocks is stored here.
     first_block: list[int]
     blocks: list[list[KVCacheBlock]]
-    block_hashes: Sequence[BlockHash] = ()
-    children: list[SnapshotNode] = field(default_factory=list)
+    # Streaming requests rebuild their hash lists in place after preemption.
+    # Keep only the aligned hashes on the incoming edge.
+    edge_hashes: tuple[BlockHash, ...] = ()
+    edges: dict[BlockHash, SnapshotNode] = field(default_factory=dict)
     completed_prompt: bool = False
     # Attention KV without recurrent state, for a connector to complete.
     kv_only: bool = False
+
+    @property
+    def parent(self) -> SnapshotNode | None:
+        """Nearest snapshot ancestor, skipping routing forks."""
+        node = self.up
+        while node is not None and not node.first_block:
+            node = node.up
+        return node
+
+    @property
+    def is_branch(self) -> bool:
+        # A routing fork always has at least two children.
+        return len(self.edges) > 1 or (
+            bool(self.edges) and not next(iter(self.edges.values())).first_block
+        )
+
+    def children(self) -> Iterator[SnapshotNode]:
+        """Nearest snapshots below this prefix, through any routing forks."""
+        pending = [iter(self.edges.values())]
+        while pending:
+            child = next(pending[-1], None)
+            if child is None:
+                pending.pop()
+            elif child.first_block:
+                yield child
+            else:
+                pending.append(iter(child.edges.values()))
 
 
 class SnapshotCache:
@@ -69,30 +98,122 @@ class SnapshotCache:
         full = (g.group_ids for g in groups if g.manager_cls.requires_full_context)
         self.full_context_ids = set(chain.from_iterable(full))
 
-    def find_snapshot(
+    def _walk(
         self,
-        block_hashes: Sequence[BlockHash],
-        max_length: int,
+        hashes: Sequence[BlockHash],
+        end: int,
+        hit_limit: int,
+        *,
         include_kv_only: bool = False,
-    ) -> SnapshotNode:
-        """Find the longest snapshot within max_length, a hit_granularity multiple."""
-        end = min(max_length, self.max_tokens)
-        node, children = self.root, iter(self.root.children)
-        while node.num_tokens < end:
-            # Alternate with a backward search to bound the cost of many siblings.
-            if exact := self.nodes.get(block_hashes[end // self.hash_block_size - 1]):
-                node = exact
+    ) -> tuple[SnapshotNode, SnapshotNode, SnapshotNode | None, int]:
+        """Return the best snapshot, last vertex, split edge and shared length."""
+        step, size = self.hit_granularity, self.hash_block_size
+        best = node = self.root
+        while node.num_tokens + step <= end:
+            child = node.edges.get(hashes[(node.num_tokens + step) // size - 1])
+            if child is None:
                 break
-            end -= self.hit_granularity
-            if (child := next(children, None)) is None:
-                break
-            n = child.num_tokens
-            if n <= end and block_hashes[n // self.hash_block_size - 1] == child.key:
-                node, children = child, iter(child.children)
-        while node.kv_only and not include_kv_only:
-            assert node.parent is not None
-            node = node.parent
-        return node
+            if (
+                child.num_tokens > end
+                or hashes[child.num_tokens // size - 1] != child.key
+            ):
+                # Prefix hashes agree up to the first mismatch on this edge.
+                start = node.num_tokens // step
+                lo = start + 1
+                hi = min(end, child.num_tokens) // step
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    idx = mid * step // size - 1
+                    if hashes[idx] == child.edge_hashes[mid - start - 1]:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                return best, node, child, lo * step
+            node = child
+            if (
+                node.first_block
+                and node.num_tokens <= hit_limit
+                and (include_kv_only or not node.kv_only)
+            ):
+                best = node
+        return best, node, None, node.num_tokens
+
+    def find_snapshot_and_prefix(
+        self, hashes: Sequence[BlockHash], limit: int, end: int
+    ) -> tuple[SnapshotNode, int]:
+        """A draft window can limit the hit without shortening the shared prefix."""
+        best, _, _, shared = self._walk(hashes, end, limit)
+        return best, shared
+
+    @staticmethod
+    def _link(parent: SnapshotNode, child: SnapshotNode) -> None:
+        parent.edges[child.edge_hashes[0]] = child
+        child.up = parent
+
+    def _insert_edge(
+        self,
+        node: SnapshotNode,
+        hashes: Sequence[BlockHash],
+        parent: SnapshotNode,
+        child: SnapshotNode | None,
+        shared: int,
+    ) -> None:
+        if shared == node.num_tokens and child is None:
+            # Replace a routing fork with a snapshot at the same boundary.
+            assert not parent.first_block and parent.up is not None
+            node.edge_hashes = parent.edge_hashes
+            node.edges = parent.edges
+            for edge in node.edges.values():
+                edge.up = node
+            self._link(parent.up, node)
+            return
+
+        if child is not None:
+            # Split the existing edge at the new snapshot or a divergence.
+            count = (shared - parent.num_tokens) // self.hit_granularity
+            prefix = child.edge_hashes[:count]
+            child.edge_hashes = child.edge_hashes[count:]
+            branch = (
+                node
+                if shared == node.num_tokens
+                else SnapshotNode(prefix[-1], parent, shared, [], [])
+            )
+            branch.edge_hashes = prefix
+            self._link(parent, branch)
+            self._link(branch, child)
+            if branch is node:
+                return
+            parent = branch
+
+        size = self.hash_block_size
+        stride = self.hit_granularity // size
+        node.edge_hashes = tuple(
+            hashes[
+                parent.num_tokens // size + stride - 1 : node.num_tokens
+                // size : stride
+            ]
+        )
+        self._link(parent, node)
+
+    def _splice(self, node: SnapshotNode) -> None:
+        assert node.up is not None
+        (child,) = node.edges.values()
+        child.edge_hashes = node.edge_hashes + child.edge_hashes
+        self._link(node.up, child)
+
+    def _unlink(self, node: SnapshotNode) -> None:
+        """Keep only branching forks and splice out unary edges."""
+        parent = node.up
+        assert parent is not None
+        if len(node.edges) > 1:
+            node.first_block = []
+            node.blocks = []
+        elif node.edges:
+            self._splice(node)
+        else:
+            del parent.edges[node.edge_hashes[0]]
+            if not parent.first_block and len(parent.edges) == 1:
+                self._splice(parent)
 
     def get_snapshot_blocks(
         self,
@@ -131,7 +252,7 @@ class SnapshotCache:
             node = node.parent
             if node is None or not node.completed_prompt:
                 return
-        if len(node.children) == 1:
+        if not node.is_branch:
             self._deprioritize(node.key)
 
     def _deprioritize(self, key: BlockHash) -> None:
@@ -146,7 +267,7 @@ class SnapshotCache:
         while pool.free_block_queue.num_free_blocks < num_blocks:
             for key in chain(self._evict_first, self.lru):
                 node = self.nodes[key]
-                gids = parent_ids if node.children else group_ids
+                gids = parent_ids if node.edges else group_ids
                 # A block is freed if this snapshot holds the only reference to it.
                 # Others reference contiguous blocks, so check both ends.
                 ends = ((b[0], b[-1]) for gid in gids if (b := node.blocks[gid]))
@@ -154,7 +275,7 @@ class SnapshotCache:
                     b.total_ref_cnt == 1 for b in chain.from_iterable(ends)
                 )
                 # Evict shared prefixes last.
-                if frees_block and len(node.children) <= 1:
+                if frees_block and not node.is_branch:
                     break
             else:
                 # Overlapping snapshots may only free a block together.
@@ -178,8 +299,8 @@ class SnapshotCache:
             return
 
         # Collect the blocks beyond the longest prefix we already store.
-        parent = self.find_snapshot(
-            request.block_hashes, pos - self.hit_granularity, include_kv_only=True
+        parent, vertex, child, shared = self._walk(
+            request.block_hashes, pos, pos - self.hit_granularity, include_kv_only=True
         )
         first_block = [0] * len(self.block_pools)
         blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_pools]
@@ -203,29 +324,25 @@ class SnapshotCache:
         if not any(blocks):
             return
 
-        node = SnapshotNode(
-            key, parent, pos, first_block, blocks, request.block_hashes, kv_only=kv_only
-        )
+        node = SnapshotNode(key, parent, pos, first_block, blocks, kv_only=kv_only)
         if saved is not None:
             # Replace a saved snapshot only to fill in its draft window.
             if same_kind and sum(first_block) >= sum(saved.first_block):
                 return
             node.completed_prompt = saved.completed_prompt
             self.remove(key)
+            _, vertex, child, shared = self._walk(request.block_hashes, pos, 0)
         self.nodes[key] = node
         self.max_tokens = max(self.max_tokens, pos)
         # A snapshot holds one reference to each block it stores.
         for pool, group_blocks in zip(self.block_pools, blocks):
             pool.retain_cache_blocks(group_blocks)
 
-        # A -> B becomes A -> X -> B.
-        for child in tuple(parent.children):
-            if child.num_tokens > pos and child.block_hashes[idx] == key:
-                self._reparent(child, node)
-                self._drop_inherited_blocks(node, child)
-        parent.children.append(node)
+        self._insert_edge(node, request.block_hashes, vertex, child, shared)
+        for descendant in node.children():
+            self._drop_inherited_blocks(node, descendant)
 
-        if parent.kv_only and len(parent.children) == 1:
+        if parent.kv_only and not parent.is_branch:
             # The new snapshot holds the same KV.
             self.remove(parent.key)
             parent = node.parent or self.root
@@ -249,12 +366,12 @@ class SnapshotCache:
         for key in islice(chain(self._evict_first, self.lru), limit):
             node = self.nodes[key]
             # Shared prefixes are normally evicted last.
-            if len(node.children) > 1:
+            if node.is_branch:
                 shared.append(node)
                 continue
 
             # Skip children already evicted in this preview.
-            child = next(iter(node.children), None)
+            child = next(iter(node.edges.values()), None)
             while child in successor:
                 child = successor[child]
             successor[node] = child
@@ -280,7 +397,7 @@ class SnapshotCache:
             for pool, blocks in zip(self.block_pools, node.blocks):
                 pool.release_cache_blocks(blocks)
         self.nodes.clear()
-        self.root.children.clear()
+        self.root.edges.clear()
         self.max_tokens = 0
         self.lru.clear()
         self._evict_first.clear()
@@ -312,14 +429,9 @@ class SnapshotCache:
             self.max_tokens = 0
         parent = node.parent
         assert parent is not None
-        parent.children.remove(node)
-        if not node.children and parent.children:
-            # The surviving continuations still share this prefix.
-            self.touch(parent.key)
+        children = list(node.children())
 
-        # A -> X -> B becomes A -> B.
-        for child in tuple(node.children):
-            self._reparent(child, parent)
+        for i, child in enumerate(children):
             # Invalidation can drop blocks from the start of a draft window.
             child.first_block = list(map(max, child.first_block, node.first_block))
             for gid in self.block_sizes:
@@ -327,19 +439,15 @@ class SnapshotCache:
                 blocks = node.blocks[gid][inherited]
                 child.blocks[gid] = blocks + child.blocks[gid]
                 # The last child takes over the references. Others need their own.
-                if node.children:
+                if i + 1 < len(children):
                     self.block_pools[gid].retain_cache_blocks(blocks)
                 else:
                     del node.blocks[gid][inherited]
         for pool, blocks in zip(self.block_pools, node.blocks):
             pool.release_cache_blocks(blocks)
-
-    def _reparent(self, node: SnapshotNode, parent: SnapshotNode) -> None:
-        """A -> B becomes X -> B, where B is the node and X the new parent."""
-        assert node.parent is not None
-        node.parent.children.remove(node)
-        node.parent = parent
-        parent.children.append(node)
+        self._unlink(node)
+        if not children and parent.edges:
+            self.touch(parent.key)
 
     def _inherited_slice(
         self, ancestor: SnapshotNode, node: SnapshotNode, gid: int
