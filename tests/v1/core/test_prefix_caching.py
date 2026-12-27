@@ -9115,6 +9115,32 @@ def test_radix_shared_prefix_and_late_branch_snapshot():
     assert cache.find_snapshot_and_prefix(left, 112, 112) == (cache.root, 0)
 
 
+@pytest.mark.parametrize("recache", [False, True])
+def test_streaming_rehash_preserves_snapshot_edges(recache):
+    """A resumed stream can replace the lookahead token and rebuild its hashes."""
+    manager = _make_hybrid_manager(["full", "mamba"], num_hash_lookahead_tokens=1)
+
+    def request(name, lookahead):
+        return make_request(
+            name, list(range(16)) + [lookahead], 16, sha256, num_hash_lookahead_tokens=1
+        )
+
+    session = request("session", 42)
+    _run_finished_request(manager, session, [16])
+    # The scheduler refreshes the same list in place after preemption.
+    session.block_hashes[:] = request("update", 43).block_hashes
+    if recache:
+        _run_finished_request(manager, request("new", 43), [16])
+
+    pool = manager.block_pool
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 1)
+    assert manager.get_computed_blocks(request("old-probe", 42))[1] == 0
+    assert manager.get_computed_blocks(request("new-probe", 43))[1] == (
+        16 if recache else 0
+    )
+    pool.free_blocks(held)
+
+
 def test_prompt_aging_across_intermediate_snapshots():
     manager = _make_hybrid_manager(["full", "mamba"])
     other = make_request("unrelated", [100] * 17, 16, sha256)

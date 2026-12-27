@@ -36,7 +36,9 @@ class SnapshotNode:
     # beyond the parent's complete blocks is stored here.
     first_block: list[int]
     blocks: list[list[KVCacheBlock]]
-    block_hashes: Sequence[BlockHash] = ()
+    # Streaming requests rebuild their hash lists in place after preemption.
+    # Keep only the aligned hashes on the incoming edge.
+    edge_hashes: tuple[BlockHash, ...] = ()
     edges: dict[BlockHash, SnapshotNode] = field(default_factory=dict)
     completed_prompt: bool = False
     # Attention KV without recurrent state, for a connector to complete.
@@ -127,12 +129,13 @@ class SnapshotCache:
                 or hashes[child.num_tokens // size - 1] != child.key
             ):
                 # Prefix hashes agree up to the first mismatch on this edge.
-                lo = node.num_tokens // step + 1
+                start = node.num_tokens // step
+                lo = start + 1
                 hi = min(end, child.num_tokens) // step
                 while lo < hi:
                     mid = (lo + hi + 1) // 2
                     idx = mid * step // size - 1
-                    if hashes[idx] == child.block_hashes[idx]:
+                    if hashes[idx] == child.edge_hashes[mid - start - 1]:
                         lo = mid
                     else:
                         hi = mid - 1
@@ -153,37 +156,61 @@ class SnapshotCache:
         best, _, _, shared = self._walk(hashes, end, limit)
         return best, shared
 
-    def _link(self, parent: SnapshotNode, child: SnapshotNode) -> None:
-        idx = (parent.num_tokens + self.hit_granularity) // self.hash_block_size - 1
-        parent.edges[child.block_hashes[idx]] = child
+    @staticmethod
+    def _link(parent: SnapshotNode, child: SnapshotNode) -> None:
+        parent.edges[child.edge_hashes[0]] = child
         child.up = parent
 
     def _insert_edge(
         self,
         node: SnapshotNode,
+        hashes: Sequence[BlockHash],
         parent: SnapshotNode,
         child: SnapshotNode | None,
         shared: int,
     ) -> None:
-        if shared == node.num_tokens:
-            if child is None:
-                # Fill an existing routing fork with a newly cached snapshot.
-                assert not parent.first_block and parent.up is not None
-                node.edges = parent.edges
-                for edge in node.edges.values():
-                    edge.up = node
-                parent = parent.up
-            else:
-                self._link(node, child)
-        elif child is not None:
-            # Neither path ends at their common prefix.
-            hashes = node.block_hashes
-            key = hashes[shared // self.hash_block_size - 1]
-            fork = SnapshotNode(key, parent, shared, [], [], hashes)
-            self._link(parent, fork)
-            self._link(fork, child)
-            parent = fork
+        if shared == node.num_tokens and child is None:
+            # Replace a routing fork with a snapshot at the same boundary.
+            assert not parent.first_block and parent.up is not None
+            node.edge_hashes = parent.edge_hashes
+            node.edges = parent.edges
+            for edge in node.edges.values():
+                edge.up = node
+            self._link(parent.up, node)
+            return
+
+        if child is not None:
+            # Split the existing edge at the new snapshot or a divergence.
+            count = (shared - parent.num_tokens) // self.hit_granularity
+            prefix = child.edge_hashes[:count]
+            child.edge_hashes = child.edge_hashes[count:]
+            branch = (
+                node
+                if shared == node.num_tokens
+                else SnapshotNode(prefix[-1], parent, shared, [], [])
+            )
+            branch.edge_hashes = prefix
+            self._link(parent, branch)
+            self._link(branch, child)
+            if branch is node:
+                return
+            parent = branch
+
+        size = self.hash_block_size
+        stride = self.hit_granularity // size
+        node.edge_hashes = tuple(
+            hashes[
+                parent.num_tokens // size + stride - 1 : node.num_tokens
+                // size : stride
+            ]
+        )
         self._link(parent, node)
+
+    def _splice(self, node: SnapshotNode) -> None:
+        assert node.up is not None
+        (child,) = node.edges.values()
+        child.edge_hashes = node.edge_hashes + child.edge_hashes
+        self._link(node.up, child)
 
     def _unlink(self, node: SnapshotNode) -> None:
         """Keep only branching forks and splice out unary edges."""
@@ -192,15 +219,12 @@ class SnapshotCache:
         if len(node.edges) > 1:
             node.first_block = []
             node.blocks = []
-            return
-        if node.edges:
-            self._link(parent, next(iter(node.edges.values())))
-            return
-        idx = (parent.num_tokens + self.hit_granularity) // self.hash_block_size - 1
-        del parent.edges[node.block_hashes[idx]]
-        if not parent.first_block and len(parent.edges) == 1:
-            assert parent.up is not None
-            self._link(parent.up, next(iter(parent.edges.values())))
+        elif node.edges:
+            self._splice(node)
+        else:
+            del parent.edges[node.edge_hashes[0]]
+            if not parent.first_block and len(parent.edges) == 1:
+                self._splice(parent)
 
     def get_snapshot_blocks(
         self,
@@ -364,9 +388,7 @@ class SnapshotCache:
         if not any(blocks):
             return
 
-        node = SnapshotNode(
-            key, parent, pos, first_block, blocks, request.block_hashes, kv_only=kv_only
-        )
+        node = SnapshotNode(key, parent, pos, first_block, blocks, kv_only=kv_only)
         if saved is not None:
             # Replace a saved snapshot only to fill in its draft window.
             if same_kind and sum(first_block) >= sum(saved.first_block):
@@ -380,7 +402,7 @@ class SnapshotCache:
         for pool, group_blocks in zip(self.block_pools, blocks):
             pool.retain_cache_blocks(group_blocks)
 
-        self._insert_edge(node, vertex, child, shared)
+        self._insert_edge(node, request.block_hashes, vertex, child, shared)
         for descendant in node.children():
             self._drop_inherited_blocks(node, descendant)
 
