@@ -9139,3 +9139,124 @@ def test_streaming_rehash_preserves_snapshot_edges(recache):
         16 if recache else 0
     )
     pool.free_blocks(held)
+
+
+def test_prompt_aging_across_intermediate_snapshots():
+    manager = _make_hybrid_manager(["full", "mamba"])
+    other = make_request("unrelated", [100] * 17, 16, sha256)
+    _run_finished_request(manager, other, [16, 17])
+    turns = [make_request(str(n), list(range(n)), 16, sha256) for n in (17, 49, 81)]
+    for turn, chunks in zip(turns, ([16, 17], [32, 48, 49], [64, 80, 81])):
+        _run_finished_request(manager, turn, chunks)
+    # The older turn and its intermediate prefix go before unrelated KV.
+    _allocate_past_uncached_blocks(manager.block_pool, 2)
+    assert [manager.get_computed_blocks(r)[1] for r in (other, *turns)] == [
+        16,
+        0,
+        48,
+        80,
+    ]
+
+
+@pytest.mark.parametrize("evict_host", [True, False])
+def test_hisparse_preview_and_eviction_follow_requesting_pool(evict_host):
+    size = HISPARSE_BLOCK_SIZE
+    config = make_hisparse_kv_cache_config(32, 16)
+    mamba = _make_hybrid_kv_cache_config(size, config.num_blocks, ["mamba"])
+    config.kv_cache_groups.insert(0, mamba.kv_cache_groups[0])
+    manager = make_kv_cache_manager(config, max_model_len=128, hash_block_size=size)
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+
+    def store(rid, tokens):
+        request = make_request(rid, tokens, size, sha256)
+        blocks, hit, _ = manager.get_computed_blocks(request)
+        assert _allocate_scheduled(
+            manager,
+            request,
+            len(tokens) - hit,
+            num_new_computed_tokens=hit,
+            new_computed_blocks=blocks,
+        )
+        _publish_hisparse_pages(manager)
+        manager.new_step_starts()
+        manager.free(request)
+        return request
+
+    parent = store("parent", [1] * size)
+    child = store("child", [1] * (size * 2))
+    other = store("other", [2] * size)
+    cache.touch(child.block_hashes[-1])
+    # Parent's host page transfers to the child. Its GPU state can be freed.
+    pool = _host_manager(manager).block_pool if evict_host else manager.block_pool
+    drain = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    before = list(cache.lru)
+    preview = pool.get_blocks_near_eviction(1)
+    assert list(cache.lru) == before
+    extra = pool.get_new_blocks(1)
+    assert [b.block_id for b in preview] == [b.block_id for b in extra]
+    assert (parent.block_hashes[-1] in cache.nodes) == evict_host
+    assert (other.block_hashes[-1] in cache.nodes) != evict_host
+    assert child.block_hashes[-1] in cache.nodes
+    pool.free_blocks(drain + extra)
+    assert manager.reset_prefix_cache()
+
+
+def test_eviction_finds_idle_interior_block_with_pinned_endpoints():
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    first = make_request("first", list(range(48)), 16, sha256)
+    other = make_request("other", [99] * 16, 16, sha256)
+    _run_finished_request(manager, first, [48])
+    _run_finished_request(manager, other, [16])
+    pool = manager.block_pool
+    blocks, hit, _ = manager.get_computed_blocks(
+        make_request("read", list(range(49)), 16, sha256)
+    )
+    assert hit == 48
+    a, middle, b = blocks.blocks[0]
+    pinned = [a, b, blocks.blocks[1][-1]]
+    pool.touch(pinned)
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    assert pool.get_blocks_near_eviction(1) == [middle]
+    extra = pool.get_new_blocks(1)
+    assert extra == [middle]
+    pool.free_blocks(held + extra + pinned)
+    assert manager.reset_prefix_cache()
+
+
+def test_window_preview_uses_updated_descendants():
+    manager = _make_hybrid_manager(["full", "sliding_window"])
+    request = make_request("prompt", list(range(48)), 16, sha256)
+    _run_finished_request(manager, request, [48])
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+    # Evict 48 first. Then 16 must see 32 as the tip of the window.
+    for index in (0, 1):
+        cache.touch(request.block_hashes[index])
+    assert [cache.nodes[k].num_tokens for k in cache.lru] == [48, 16, 32]
+    pool = manager.block_pool
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    preview = pool.get_blocks_near_eviction(3)
+    actual = pool.get_new_blocks(3)
+    assert sorted(b.block_id for b in preview) == sorted(b.block_id for b in actual)
+    pool.free_blocks(held + actual)
+
+
+def test_eviction_skips_pinned_snapshots_beyond_lookahead():
+    manager = _make_hybrid_manager(["full", "mamba"])
+    pool = manager.block_pool
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+    for i in range(33):
+        request = make_request(str(i), [i] * 16, 16, sha256)
+        _run_finished_request(manager, request, [16])
+    *pinned, idle = cache.lru
+    blocks = [b for k in pinned for group in cache.nodes[k].blocks for b in group]
+    pool.touch(blocks)
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    preview = pool.get_blocks_near_eviction(1)
+    actual = pool.get_new_blocks(1)
+    assert idle not in cache.nodes
+    assert list(cache.lru) == pinned
+    assert preview == actual
+    pool.free_blocks(held + actual + blocks)

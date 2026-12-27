@@ -96,18 +96,8 @@ class SnapshotBlockPool(BlockPool):
         # Active readers and shared prefixes can take several visits to free a block.
         assert self.snapshot_cache is not None
         num_visits = 8 * limit - len(blocks)
-        preview = self.snapshot_cache.preview_evictions(num_visits)
-        refs: dict[int, int] = {}
-        for block in islice(preview, num_visits):
-            if block.pool is not self._weak_self or block.ref_cnt:
-                continue
-            bid = block.block_id
-            refs[bid] = refs.get(bid, block.cache_ref_cnt) - 1
-            if refs[bid] == 0:
-                blocks.append(block)
-                remaining -= 1
-                if not remaining:
-                    break
+        preview = self.snapshot_cache.preview_evictions(self, num_visits)
+        blocks.extend(islice(preview, remaining))
         return blocks
 
 
