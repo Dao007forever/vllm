@@ -9222,3 +9222,41 @@ def test_eviction_finds_idle_interior_block_with_pinned_endpoints():
     assert extra == [middle]
     pool.free_blocks(held + extra + pinned)
     assert manager.reset_prefix_cache()
+
+
+def test_window_preview_uses_updated_descendants():
+    manager = _make_hybrid_manager(["full", "sliding_window"])
+    request = make_request("prompt", list(range(48)), 16, sha256)
+    _run_finished_request(manager, request, [48])
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+    # Evict 48 first. Then 16 must see 32 as the tip of the window.
+    for index in (0, 1):
+        cache.touch(request.block_hashes[index])
+    assert [cache.nodes[k].num_tokens for k in cache.lru] == [48, 16, 32]
+    pool = manager.block_pool
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    preview = pool.get_blocks_near_eviction(3)
+    actual = pool.get_new_blocks(3)
+    assert sorted(b.block_id for b in preview) == sorted(b.block_id for b in actual)
+    pool.free_blocks(held + actual)
+
+
+def test_eviction_skips_pinned_snapshots_beyond_lookahead():
+    manager = _make_hybrid_manager(["full", "mamba"])
+    pool = manager.block_pool
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+    for i in range(33):
+        request = make_request(str(i), [i] * 16, 16, sha256)
+        _run_finished_request(manager, request, [16])
+    *pinned, idle = cache.lru
+    blocks = [b for k in pinned for group in cache.nodes[k].blocks for b in group]
+    pool.touch(blocks)
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    preview = pool.get_blocks_near_eviction(1)
+    actual = pool.get_new_blocks(1)
+    assert idle not in cache.nodes
+    assert list(cache.lru) == pinned
+    assert preview == actual
+    pool.free_blocks(held + actual + blocks)

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
-# Bound policy work on long conversations, pinned queues and large prefixes.
+# Bound turn traversal, victim preference and per-group block checks.
 _MAX_TURN_HOPS = 64
 _MAX_LOOKAHEAD = 32
 _MAX_BLOCK_CHECKS = 16
@@ -278,9 +278,18 @@ class SnapshotCache:
         if key in self.lru:
             self._evict_first[key] = self.lru.pop(key)
 
-    def _expires_in_chain(self, child: SnapshotNode, gid: int, index: int) -> bool:
+    def _expires_in_chain(
+        self,
+        child: SnapshotNode,
+        gid: int,
+        index: int,
+        updates: dict[BlockHash, SnapshotNode] | None,
+    ) -> bool:
         """Can a short run of older windows release this block before the tip?"""
         for _ in range(_MAX_WINDOW_HOPS):
+            # An ancestor can still point to the original version of this child.
+            if updates:
+                child = updates.get(child.key, child)
             if child.first_block[gid] > index:
                 return True
             if not child.edges or child.is_branch:
@@ -293,10 +302,14 @@ class SnapshotCache:
         pool: SnapshotBlockPool,
         candidates: Iterator[SnapshotNode],
         refs: dict[int, int] | None = None,
+        updates: dict[BlockHash, SnapshotNode] | None = None,
     ) -> SnapshotNode:
         """Prefer an immediate release over dropping a shared reference."""
         first = fallback = None
-        for node in islice(candidates, _MAX_LOOKAHEAD):
+        for rank, node in enumerate(candidates):
+            # Keep searching if the entire lookahead was pinned or inherited.
+            if rank >= _MAX_LOOKAHEAD and fallback is not None:
+                return fallback
             if first is None:
                 first = node
             if node.is_branch:
@@ -312,7 +325,7 @@ class SnapshotCache:
                     oldest = blocks[keep.start]
                     index = cdiv(node.num_tokens, self.block_sizes[gid]) - len(blocks)
                     if not oldest.ref_cnt and self._expires_in_chain(
-                        child, gid, index + keep.start
+                        child, gid, index + keep.start, updates
                     ):
                         return node
                 # Sample both ends when a long prefix has pinned readers.
@@ -424,23 +437,37 @@ class SnapshotCache:
     def preview_evictions(
         self, pool: SnapshotBlockPool, limit: int
     ) -> Iterator[KVCacheBlock]:
-        """Simulate the same victim choices on a bounded slice of the queues."""
-        keys = islice(chain(self._evict_first, self.lru), limit + _MAX_LOOKAHEAD)
-        pending = OrderedDict((k, self.nodes[k]) for k in keys)
+        """Simulate up to limit evictions, copying only changed nodes."""
+        updates: dict[BlockHash, SnapshotNode] = {}
         refs: dict[int, int] = {}
         removed: set[BlockHash] = set()
-        for _ in range(limit):
-            if not pending:
-                return
-            node = self._select_victim(pool, iter(pending.values()), refs)
+        keys = chain(self._evict_first, self.lru)
+        pending: OrderedDict[BlockHash, None] = OrderedDict()
+        refreshed: OrderedDict[BlockHash, None] = OrderedDict()
+
+        def candidates() -> Iterator[SnapshotNode]:
+            # Revisit skipped candidates, then advance past each new key once.
+            for key in pending:
+                yield updates.get(key, self.nodes[key])
+            for key in keys:
+                if key not in refreshed:
+                    pending[key] = None
+                    yield updates.get(key, self.nodes[key])
+            for key in refreshed:
+                yield updates[key]
+
+        for _ in range(min(limit, len(self.nodes))):
+            node = self._select_victim(pool, candidates(), refs, updates)
             if node.is_branch:
                 # Do not speculate about transfers to multiple pinned branches.
                 return
-            del pending[node.key]
+            pending.pop(node.key, None)
+            refreshed.pop(node.key, None)
+            updates.pop(node.key, None)
             removed.add(node.key)
             child = next(iter(node.edges.values()), None)
             if child is not None:
-                child = pending.get(child.key, child)
+                child = updates.get(child.key, child)
             inherited_blocks = child.blocks.copy() if child else []
             for gid, blocks in enumerate(node.blocks):
                 if not blocks:
@@ -458,16 +485,16 @@ class SnapshotCache:
                     refs[bid] = refs.get(bid, block.cache_ref_cnt) - 1
                     if refs[bid] == 0:
                         yield block
-            if child is not None and child.key in pending:
-                pending[child.key] = replace(child, blocks=inherited_blocks)
+            if child is not None:
+                updates[child.key] = replace(child, blocks=inherited_blocks)
 
             parent = node.parent
             while parent is not None and parent.key in removed:
                 parent = parent.parent
-            if parent is None or parent.key not in pending:
+            if parent is None or parent is self.root:
                 continue
             # Reconnect the nearest live parent without mutating the radix tree.
-            current = pending[parent.key]
+            current = updates.get(parent.key, parent)
             edges = {
                 n.key: n
                 for n in islice(current.children(), limit + 2)
@@ -475,9 +502,11 @@ class SnapshotCache:
             }
             if child is not None:
                 edges[child.key] = child
-            pending[parent.key] = replace(current, edges=edges)
+            updates[parent.key] = replace(current, edges=edges)
             if child is None and edges:
-                pending.move_to_end(parent.key)
+                pending.pop(parent.key, None)
+                refreshed[parent.key] = None
+                refreshed.move_to_end(parent.key)
 
     def clear(self) -> None:
         for node in self.nodes.values():
